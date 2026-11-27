@@ -3,6 +3,19 @@
 All notable changes to Muhatap are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Play a call's recording on its card: once the recording is in (about 20 s after the call), a play/pause button,
+  a seek bar and the time sit next to "Klasörü aç". If it cannot be played, the card says so and opens it in
+  Windows' own player instead.
+
+### Fixed
+- A finished conversation's card no longer disappears when the next call starts: it stays until its note is written
+  or you close it. Older finished cards fold to two lines (who, when, what is left to do) with "Aç" to open them.
+  This also holds for a waiting call and a call whose phone went away, until the call log says nobody answered.
+- The next-call date field's hint is no longer cut off.
+
 ## [0.2.0-beta.1] - 2026-11-27
 
 The first public release. Download `Muhatap-0.2.0-beta.1-windows-x64.zip`, unzip it into a folder of its own and

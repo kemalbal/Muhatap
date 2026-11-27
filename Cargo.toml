@@ -56,6 +56,8 @@ winreg = "0.55"
 # executable's resources. Both crates are already in the tree via eframe.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    # The card plays a call's recording through Windows' own MCI (mciSendStringW in winmm.dll), no audio crate.
+    "Win32_Media_Multimedia",
     "Win32_Security",
     "Win32_System_Console",
     "Win32_System_JobObjects",

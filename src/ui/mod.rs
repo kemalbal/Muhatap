@@ -23,6 +23,7 @@ pub mod i18n;
 pub mod import;
 pub mod list;
 pub mod pairing;
+pub mod player;
 pub mod settings;
 pub mod setup_wizard;
 pub mod theme;

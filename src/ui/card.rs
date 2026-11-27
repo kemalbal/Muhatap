@@ -4,6 +4,11 @@
 //! buttons. Per-card form state (typed note, chosen chips...) lives in [`CardsUi`]; everything the user does is
 //! returned as [`Command`]s.
 //!
+//! A finished conversation's card stays until its note is written or it is closed, also after the next call started,
+//! so the stack can hold several finished cards. The newest card is always drawn full; every older finished one folds
+//! to two lines (who and when, what is left to do) with "Aç" to open it, so the always-on-top window stays small.
+//! A finished card plays its recording once the runtime has it ([`super::player`]).
+//!
 //! Typed text is never thrown away on the user's behalf: the note stays in its box until the core says it wrote that
 //! very note (a failure shows in red and keeps it, also on a card that was closed and comes back for it; text typed
 //! after Save stays and counts as unsaved; an empty Save never replaces a note), and "Personal number" asks first and
@@ -15,11 +20,12 @@ use std::time::{Duration as StdDuration, Instant};
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Weekday};
 use eframe::egui;
 use eframe::egui::{
-    Context, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
+    Color32, Context, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
 };
 
 use super::i18n::t;
 use super::list::filter_rows;
+use super::player::Player;
 use super::theme::{self, ACCENT, BG, BOX, GREEN, LINE, MUTED, RED, TEXT};
 use crate::config::{Profile, UiLanguage};
 use crate::core::{AppState, CallPhase, Card, CardId, Command, ContactView, ListSnapshot, StagedNote};
@@ -97,6 +103,8 @@ struct CardForm {
     /// The last moment the core could still bring this card back: it was shown, a call was going on, or the frame
     /// first saw that call ended (the core counts a hidden card's time from the end of its call).
     needed_at: Option<Instant>,
+    /// The user opened this finished card while it is not the newest ("Aç"); otherwise it is drawn folded then.
+    expanded: bool,
 }
 
 /// A Save the core has not confirmed yet.
@@ -234,9 +242,17 @@ pub struct CardsUi {
     /// A call was going on at the last [`CardsUi::prune`]. With every card hidden nothing repaints on a timer, so
     /// the last frame during a call can be long before its end; the frame that sees it ended restarts the clock.
     was_busy: bool,
+    /// Plays the recordings of finished calls; at most one is open.
+    player: Player,
 }
 
 impl CardsUi {
+    /// Card window state whose player opens recordings with `open` (tests pass a fake track).
+    #[cfg(test)]
+    pub(crate) fn with_opener(open: super::player::Opener) -> Self {
+        Self { player: Player::with_opener(open), ..Self::default() }
+    }
+
     /// Shows (or keeps showing) the card viewport. Does nothing when there are no cards, which closes the window.
     pub fn show(&mut self, ctx: &Context, state: &AppState, env: &CardEnv, out: &mut Vec<Command>) {
         self.prune(state, Instant::now());
@@ -280,8 +296,10 @@ impl CardsUi {
 
     /// Drops the forms of cards that are gone, except one whose Save the core has not confirmed: that card is only
     /// hidden until its note is written, and comes back with the text still in its form when the write fails. Such a
-    /// form goes [`GONE_FORM_KEPT`] after the core could last have brought the card back.
+    /// form goes [`GONE_FORM_KEPT`] after the core could last have brought the card back. A recording whose card is
+    /// gone stops playing.
     fn prune(&mut self, state: &AppState, now: Instant) {
+        self.player.prune(&state.cards);
         let busy = state.call_in_progress || self.was_busy;
         self.forms.retain(|id, form| {
             let shown = state.cards.iter().any(|c| c.id == *id);
@@ -305,7 +323,9 @@ impl CardsUi {
         }
     }
 
-    /// Draws all cards, newest first; returns the content height.
+    /// Draws all cards, newest first; returns the content height. The newest card is always full. An older finished
+    /// card is folded unless the user opened it or a "Personal" is pending on it; an older one whose call goes on
+    /// (call waiting) is always full.
     fn cards_ui(
         &mut self,
         ui: &mut Ui,
@@ -320,6 +340,7 @@ impl CardsUi {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
         let mut height = 0.0;
+        self.player.begin_frame();
         ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (n, card) in state.cards.iter().rev().enumerate() {
@@ -328,14 +349,32 @@ impl CardsUi {
                     ui.painter().rect_filled(r, 0.0, LINE);
                 }
                 let form = self.forms.entry(card.id).or_default();
+                let player = &mut self.player;
+                let older_ended = n > 0 && card.phase == CallPhase::Ended;
+                // A confirmed "Personal" keeps its countdown and Undo in view until it is sent (at most PERSONAL_UNDO).
+                let foldable = older_ended && form.personal_at.is_none();
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 14)).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
                     ui.set_width(ui.available_width());
-                    card_ui(ui, card, form, &state.list, env, out);
+                    if foldable && !form.expanded {
+                        folded_ui(ui, card, form, env.lang, out);
+                    } else {
+                        let mut draw = Draw { list: &state.list, env, player, foldable };
+                        card_ui(ui, card, form, &mut draw, out);
+                    }
                 });
             }
             height = ui.min_rect().height();
         });
+        // A card marked personal has its recording deleted by the runtime right after this frame's commands go out;
+        // an open device would keep the file, so it closes here first (the commands leave only after this returns).
+        for c in out.iter() {
+            if let Command::MarkPersonal { card } = c {
+                self.player.discard(*card);
+            }
+        }
+        // A recording whose card was folded under a newer call does not play on unseen.
+        self.player.end_frame();
         height
     }
 }
@@ -343,36 +382,111 @@ impl CardsUi {
 // ---------------------------------------------------------------------------------------------------------------------
 // One card
 
-fn card_ui(ui: &mut Ui, card: &Card, form: &mut CardForm, list: &ListSnapshot, env: &CardEnv, out: &mut Vec<Command>) {
-    let l = env.lang;
-    let kind = kind_of(card);
+/// What drawing a full card needs besides the card, its form and the commands it sends.
+struct Draw<'a> {
+    list: &'a ListSnapshot,
+    env: &'a CardEnv<'a>,
+    player: &'a mut Player,
+    /// An older finished card the user opened (and no "Personal" pending on it): it offers to fold again.
+    foldable: bool,
+}
+
+/// The work every card does each frame, whether it is drawn full or folded: take in what the core answered and send a
+/// "Personal" whose undo time is over, then `draw`, then tell the core whether the card holds unsaved input. Both ways
+/// of drawing go through here, so a folded card still confirms saves, runs the Personal undo timer and reports its
+/// dirty state.
+fn with_bookkeeping(
+    card: &Card,
+    form: &mut CardForm,
+    out: &mut Vec<Command>,
+    draw: impl FnOnce(&mut CardForm, &mut Vec<Command>, Instant),
+) {
     let now = Instant::now();
     form.acknowledge(card, now);
     personal_due(card, form, now, out);
-
-    status_line(ui, card, l);
-    title(ui, card, kind, l);
-
-    if kind == Kind::Unknown && card.phone_book_name.is_none() && !card.number.is_empty() {
-        ui.label(theme::muted(t(l, "card.not_contact")));
-    }
-    if let Some(c) = &card.contact {
-        contact_fields(ui, c, l);
-    }
-    if kind != Kind::Compact {
-        recent_calls(ui, card, l);
-        transcript_box(ui, card, env);
-        transcript_footer(ui, card, l);
-    }
-    match kind {
-        Kind::Known if card.phase != CallPhase::Ringing => note_form(ui, card, form, list.has_date, env, out),
-        Kind::Unknown if card.number.is_empty() => pick_form(ui, card, form, list, l, out),
-        Kind::Unknown => add_form(ui, card, form, env, out),
-        _ => {}
-    }
-    message_line(ui, card, form, l, now);
-    button_row(ui, card, form, kind, l, out);
+    draw(form, out, now);
     sync_dirty(card, form, out);
+}
+
+fn card_ui(ui: &mut Ui, card: &Card, form: &mut CardForm, d: &mut Draw, out: &mut Vec<Command>) {
+    let env = d.env;
+    let l = env.lang;
+    let kind = kind_of(card);
+    with_bookkeeping(card, form, out, |form, out, now| {
+        status_line(ui, card, l, d.foldable.then_some(&mut form.expanded));
+        title(ui, card, kind, l);
+
+        if kind == Kind::Unknown && card.phone_book_name.is_none() && !card.number.is_empty() {
+            ui.label(theme::muted(t(l, "card.not_contact")));
+        }
+        if let Some(c) = &card.contact {
+            contact_fields(ui, c, l);
+        }
+        if kind != Kind::Compact {
+            recent_calls(ui, card, l);
+            transcript_box(ui, card, env);
+            transcript_footer(ui, card, l, d.player);
+        }
+        match kind {
+            Kind::Known if card.phase != CallPhase::Ringing => note_form(ui, card, form, d.list.has_date, env, out),
+            Kind::Unknown if card.number.is_empty() => pick_form(ui, card, form, d.list, l, out),
+            Kind::Unknown => add_form(ui, card, form, env, out),
+            _ => {}
+        }
+        message_line(ui, card, form, l, now);
+        button_row(ui, card, form, kind, l, out);
+    });
+}
+
+/// An older finished card, folded: who and when on the first line, what is left to do on it on the second, and "Aç"
+/// on the right to open it again.
+fn folded_ui(ui: &mut Ui, card: &Card, form: &mut CardForm, l: UiLanguage, out: &mut Vec<Command>) {
+    with_bookkeeping(card, form, out, |form, _, _| {
+        let (state, color) = folded_state(card, form, l);
+        let mut when = format!("\u{b7}  {}", card.started.format("%H:%M"));
+        if let Some(d) = card.duration_sec.filter(|d| *d > 0) {
+            when = format!("{when}  \u{b7}  {}", duration_text(d, l));
+        }
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::bold(shown_name(card).unwrap_or(shown_number(card, l))).size(17.0));
+                        ui.label(theme::muted(when));
+                    });
+                    ui.add(egui::Label::new(RichText::new(state).color(color).size(13.5)).wrap());
+                });
+            },
+            |ui| {
+                if theme::button(ui, t(l, "card.unfold")).clicked() {
+                    form.expanded = true;
+                }
+            },
+        );
+        if form.personal_at.is_some() {
+            // A safeguard: a card with a pending Personal is drawn full, but its undo time would run on here too.
+            ui.ctx().request_repaint_after(StdDuration::from_millis(250));
+        }
+    });
+}
+
+/// The second line of a folded card, the first that applies: a pending "Personal" (a card with one is drawn full, so
+/// this is a safeguard), a failed save (the same red sentence as on the full card), input not saved yet, a saved
+/// note, or nothing entered.
+fn folded_state(card: &Card, form: &CardForm, l: UiLanguage) -> (&'static str, Color32) {
+    if form.personal_at.is_some() {
+        (t(l, "card.personal_pending"), ACCENT)
+    } else if let Some(key) = card.message.as_deref().and_then(failure_key) {
+        (t(l, key), RED)
+    } else if form.unsaved() {
+        (t(l, "card.fold_unsaved"), ACCENT)
+    } else if card.note_saved {
+        (t(l, "card.fold_saved"), MUTED)
+    } else {
+        (t(l, "card.fold_no_details"), MUTED)
+    }
 }
 
 /// The core's answer: a failure in red as a plain sentence (until it is fixed), a success in green for a few seconds.
@@ -415,10 +529,27 @@ fn failure_key(msg: &str) -> Option<&'static str> {
     }
 }
 
-/// "Incoming - talking 02:14 - reached", in amber while the call is live and muted afterwards.
-fn status_line(ui: &mut Ui, card: &Card, l: UiLanguage) {
+/// "Incoming - talking 02:14 - reached", in amber while the call is live and muted afterwards. With `expanded` (an
+/// older finished card the user opened) a small "Küçült" at the right folds the card again.
+fn status_line(ui: &mut Ui, card: &Card, l: UiLanguage, expanded: Option<&mut bool>) {
     let color = if card.phase == CallPhase::Ended { MUTED } else { ACCENT };
-    ui.label(theme::bold(status_parts(card, l, Local::now()).join("  \u{b7}  ")).color(color).size(13.5));
+    let text = theme::bold(status_parts(card, l, Local::now()).join("  \u{b7}  ")).color(color).size(13.5);
+    let Some(expanded) = expanded else {
+        ui.label(text);
+        return;
+    };
+    // The text wraps in the room left of the button, as it does on a card without one.
+    egui::Sides::new().shrink_left().wrap().show(
+        ui,
+        |ui| {
+            ui.label(text);
+        },
+        |ui| {
+            if ui.small_button(t(l, "card.fold")).clicked() {
+                *expanded = false;
+            }
+        },
+    );
 }
 
 fn status_parts(card: &Card, l: UiLanguage, now: DateTime<Local>) -> Vec<String> {
@@ -459,15 +590,23 @@ fn status_parts(card: &Card, l: UiLanguage, now: DateTime<Local>) -> Vec<String>
     parts
 }
 
-fn title(ui: &mut Ui, card: &Card, kind: Kind, l: UiLanguage) {
-    let number = match card.display_number.as_str() {
+/// The number as the card shows it, or why there is none.
+fn shown_number(card: &Card, l: UiLanguage) -> &str {
+    match card.display_number.as_str() {
         "" if card.number_unknown => t(l, "card.number_unknown"),
         "" => t(l, "card.hidden_number"),
         shown => shown,
-    };
-    let name =
-        card.contact.as_ref().map(|c| c.name.as_str()).filter(|n| !n.is_empty()).or(card.phone_book_name.as_deref());
-    match name {
+    }
+}
+
+/// The name the caller is known by: the contact's, else the phone book's.
+fn shown_name(card: &Card) -> Option<&str> {
+    card.contact.as_ref().map(|c| c.name.as_str()).filter(|n| !n.is_empty()).or(card.phone_book_name.as_deref())
+}
+
+fn title(ui: &mut Ui, card: &Card, kind: Kind, l: UiLanguage) {
+    let number = shown_number(card, l);
+    match shown_name(card) {
         Some(name) => {
             ui.label(theme::bold(name).size(if kind == Kind::Compact { 20.0 } else { 25.0 }));
             let mut line = number.to_string();
@@ -577,14 +716,20 @@ fn transcript_box(ui: &mut Ui, card: &Card, env: &CardEnv) {
     });
 }
 
-fn transcript_footer(ui: &mut Ui, card: &Card, l: UiLanguage) {
+/// After-call status, the recording's player with "Klasörü aç" next to it, and the summary.
+fn transcript_footer(ui: &mut Ui, card: &Card, l: UiLanguage, player: &mut Player) {
     if !card.transcript_status.is_empty() {
         ui.label(theme::hint(&card.transcript_status));
     }
-    if let Some(folder) = card.archive.as_ref()
-        && ui.small_button(t(l, "card.open_folder")).clicked()
-    {
-        open_folder(folder);
+    let mut folder_button = |ui: &mut Ui| {
+        if let Some(folder) = card.archive.as_ref()
+            && ui.small_button(t(l, "card.open_folder")).clicked()
+        {
+            open_folder(folder);
+        }
+    };
+    if !player.row(ui, card, l, &mut folder_button) {
+        folder_button(ui);
     }
     if let Some(summary) = card.summary.as_ref().filter(|s| !s.is_empty()) {
         ui.label(theme::section(t(l, "card.summary")));
@@ -699,7 +844,8 @@ fn note_form(ui: &mut Ui, card: &Card, form: &mut CardForm, has_date: bool, env:
     let date_ok = if typed { parsed.is_some() } else { !needs_date };
     ui.horizontal_wrapped(|ui| {
         ui.label(theme::hint(t(l, "card.next_call")));
-        let hint = format!("{}  \u{b7}  {}  \u{b7}  +3", fmt_day(today), t(l, "card.tomorrow").to_lowercase());
+        // Fits the 150-point field; "tomorrow" is the button next to it, and the hover text lists every form.
+        let hint = format!("{}  \u{b7}  +3", fmt_day(today));
         ui.add(
             TextEdit::singleline(&mut form.next_call)
                 .hint_text(theme::muted(hint))
@@ -1064,6 +1210,7 @@ mod tests {
             transcript_status: String::new(),
             transcript_path: None,
             archive: None,
+            recording: None,
             summary: None,
             message: None,
             demo: false,
@@ -1354,6 +1501,7 @@ mod tests {
             list: ListSnapshot,
             profile: Profile,
             out: Vec<Command>,
+            player: Player,
             fonts: bool,
         }
         let row = |name: &str, phone: &str| ListRow {
@@ -1397,6 +1545,7 @@ mod tests {
             transcript_status: String::new(),
             transcript_path: None,
             archive: None,
+            recording: None,
             summary: None,
             message: None,
             demo: false,
@@ -1406,8 +1555,15 @@ mod tests {
             rows: vec![row("Selin Kaya", "+905321112233"), row("Deniz Aydın", "+905321112244")],
             ..Default::default()
         };
-        let world =
-            World { card, form: CardForm::default(), list, profile: Profile::default(), out: Vec::new(), fonts: false };
+        let world = World {
+            card,
+            form: CardForm::default(),
+            list,
+            profile: Profile::default(),
+            out: Vec::new(),
+            player: Player::default(),
+            fonts: false,
+        };
         let mut h = Harness::builder().with_size(egui::vec2(CARD_WIDTH, 900.0)).build_state(
             |ctx, w: &mut World| {
                 // The app's fonts (with the "bold" family) take effect from the next frame, as in the app.
@@ -1418,9 +1574,10 @@ mod tests {
                     ctx.request_repaint();
                     return;
                 }
-                let World { card, form, list, profile, out, .. } = w;
+                let World { card, form, list, profile, out, player, .. } = w;
                 let env = CardEnv { lang: UiLanguage::Tr, profile, monitor: None };
-                egui::CentralPanel::default().show(ctx, |ui| card_ui(ui, card, form, list, &env, out));
+                let mut draw = Draw { list, env: &env, player, foldable: false };
+                egui::CentralPanel::default().show(ctx, |ui| card_ui(ui, card, form, &mut draw, out));
             },
             world,
         );
@@ -1462,5 +1619,461 @@ mod tests {
             "{:?}",
             h.state().out
         );
+    }
+
+    // ---- the card window: several cards, the player
+
+    /// A contact's card whose call ended a while ago, without a note.
+    fn ended_card(id: CardId, name: &str) -> Card {
+        let mut card = talking_card();
+        card.id = id;
+        card.number = format!("+90555000000{id}");
+        card.display_number = format!("0555 000 00 0{id}");
+        card.contact = Some(ContactView { name: name.into(), ..Default::default() });
+        card.started -= Duration::minutes(5);
+        card.phase = CallPhase::Ended;
+        card.ended_at = Some(Local::now() - Duration::minutes(3));
+        card.duration_sec = Some(95);
+        card
+    }
+
+    /// The card window as the app draws it, in Turkish, over `state`.
+    struct Window {
+        cards: CardsUi,
+        state: AppState,
+        profile: Profile,
+        out: Vec<Command>,
+        fonts: bool,
+    }
+
+    fn window(cards: CardsUi, list: Vec<Card>) -> egui_kittest::Harness<'static, Window> {
+        let mut state = AppState::new(crate::config::Config::default());
+        state.cards = list;
+        let world = Window { cards, state, profile: Profile::default(), out: Vec::new(), fonts: false };
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(CARD_WIDTH, 1400.0)).build_state(
+            |ctx, w: &mut Window| {
+                // The app's fonts (with the "bold" family) take effect from the next frame, as in the app.
+                if !w.fonts {
+                    crate::ui::theme::install_fonts(ctx);
+                    crate::ui::theme::apply(ctx);
+                    w.fonts = true;
+                    ctx.request_repaint();
+                    return;
+                }
+                let Window { cards, state, profile, out, .. } = w;
+                let env = CardEnv { lang: UiLanguage::Tr, profile, monitor: None };
+                cards.prune(state, Instant::now());
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    cards.cards_ui(ui, state, &env, out, 1400.0);
+                });
+            },
+            world,
+        );
+        h.run_steps(2);
+        h
+    }
+
+    #[test]
+    fn older_finished_cards_fold_to_one_line_and_open_again() {
+        use egui_kittest::kittest::Queryable;
+
+        // Oldest first, as the core lists them: a finished conversation without a note, then the call going on now.
+        let mut h = window(CardsUi::default(), vec![ended_card(1, "Ali Örnek"), talking_card()]);
+        let saves = |h: &egui_kittest::Harness<'_, Window>| h.query_all_by_label("Kaydet").count();
+        // The newest card is full; the older one folds: who, when, what is left to do, and "Aç". No note form.
+        h.get_by_label("Ayşe Örnek");
+        h.get_by_label("Ali Örnek");
+        h.get_by_label_contains("1 dk 35 sn");
+        h.get_by_label("Bilgiler girilmedi");
+        assert_eq!(saves(&h), 1, "only the newest card's note form");
+        assert!(h.query_by_label("Küçült").is_none(), "the newest card does not fold");
+
+        h.get_by_label("Aç").click();
+        h.run_steps(2);
+        assert_eq!(saves(&h), 2, "opened: its note form is there");
+        assert!(h.query_by_label("Aç").is_none());
+        h.get_by_label("Küçült").click();
+        h.run_steps(2);
+        assert_eq!(saves(&h), 1, "folded again");
+        h.get_by_label("Aç");
+
+        // The newest card goes: the older one is the newest now and is drawn full, whatever it was before.
+        h.state_mut().state.cards.truncate(1);
+        h.run_steps(2);
+        assert_eq!(saves(&h), 1);
+        assert!(h.query_by_label("Aç").is_none() && h.query_by_label("Küçült").is_none());
+    }
+
+    /// The form of a Save the core was given for `note`, as the card holds it after Save.
+    fn sent_form(note: &str, failed: bool) -> CardForm {
+        let asked = StagedNote { note: note.into(), ..Default::default() };
+        let sent = SentNote { asked, day: Local::now().date_naive(), failed };
+        CardForm { note: note.into(), sent: Some(sent), ..Default::default() }
+    }
+
+    #[test]
+    fn a_folded_card_says_what_is_left_to_do() {
+        use egui_kittest::kittest::Queryable;
+
+        // A failed save: the same plain sentence as on the full card, in red. The note it did not write is unsaved
+        // input too, but the failure says more.
+        let mut failed = ended_card(1, "Ali Örnek");
+        failed.message = Some(LOCKED.into());
+        // A saved note.
+        let mut saved = ended_card(2, "Can Örnek");
+        saved.note_saved = true;
+        saved.saved_note = written("teklif istedi");
+        saved.message = Some("Not kaydedildi".into());
+        let mut cards = CardsUi::default();
+        cards.forms.insert(1, sent_form("geri arayacak", true));
+        let h = window(cards, vec![failed, saved, talking_card()]);
+        h.get_by_label(t(UiLanguage::Tr, "card.save_locked"));
+        assert!(h.state().cards.forms[&1].unsaved());
+        assert!(h.query_by_label("Kaydedilmemiş not var").is_none());
+        h.get_by_label("Not kaydedildi");
+        assert_eq!(h.query_all_by_label("Aç").count(), 2);
+    }
+
+    /// A folded card still runs the per-frame work, drawn as the app draws it: its unsaved input keeps it dirty (and
+    /// the line says so), and the core's write of the note it sent clears its form.
+    #[test]
+    fn a_folded_card_keeps_its_bookkeeping() {
+        use egui_kittest::kittest::Queryable;
+
+        let typed = ended_card(1, "Ali Örnek");
+        let mut wrote = ended_card(2, "Can Örnek");
+        wrote.note_saved = true;
+        wrote.saved_note = written("teklif istedi");
+        let mut cards = CardsUi::default();
+        cards.forms.insert(1, CardForm { note: "geri arayacak".into(), ..Default::default() });
+        cards.forms.insert(2, sent_form("teklif istedi", false));
+        let h = window(cards, vec![typed, wrote, talking_card()]);
+        assert_eq!(h.query_all_by_label("Aç").count(), 2, "both are folded");
+        h.get_by_label("Kaydedilmemiş not var");
+        let out = &h.state().out;
+        assert!(out.iter().any(|c| matches!(c, Command::SetDirty { card: 1, dirty: true })), "{out:?}");
+        let form = &h.state().cards.forms[&2];
+        assert!(form.sent.is_none() && form.note.is_empty(), "the write was taken in");
+    }
+
+    /// An unknown number's finished card, kept for its note, whose "Personal" was confirmed just before the next call
+    /// rang: it stays full with its countdown and Undo until the mark is sent (a folded one would hide them), and
+    /// folds only then.
+    #[test]
+    fn a_pending_personal_keeps_an_older_card_open() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut unknown = ended_card(1, "");
+        unknown.contact = None;
+        let mut cards = CardsUi::default();
+        cards.forms.insert(1, CardForm { personal_at: Some(Instant::now() + PERSONAL_UNDO), ..Default::default() });
+        let mut h = window(cards, vec![unknown, talking_card()]);
+        h.get_by_label("Geri al");
+        h.get_by_label_contains("Kişisel olarak işaretleniyor");
+        assert!(h.query_by_label("Aç").is_none() && h.query_by_label("Küçült").is_none());
+        let marked = |h: &egui_kittest::Harness<'_, Window>| {
+            h.state().out.iter().any(|c| matches!(c, Command::MarkPersonal { card: 1 }))
+        };
+        assert!(!marked(&h));
+
+        // The undo time is over: the mark goes, and only then does the card fold.
+        h.state_mut().cards.forms.get_mut(&1).unwrap().personal_at = Some(Instant::now());
+        h.run_steps(2);
+        assert!(marked(&h), "{:?}", h.state().out);
+        h.get_by_label("Aç");
+        assert!(h.query_by_label("Geri al").is_none());
+        // Should a card with a pending Personal ever be folded, its line says so.
+        let pending = CardForm { personal_at: Some(Instant::now()), ..Default::default() };
+        let card = ended_card(1, "Ali Örnek");
+        assert_eq!(folded_state(&card, &pending, UiLanguage::Tr), (t(UiLanguage::Tr, "card.personal_pending"), ACCENT));
+    }
+
+    /// What the fake device says its mode is.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    enum FakeMode {
+        #[default]
+        Stopped,
+        Playing,
+        Paused,
+        /// Neither: a passing state ("not ready", "seeking") or a status call that failed.
+        Unclear,
+    }
+
+    /// What the fake track was asked, shared with the test.
+    #[derive(Default)]
+    struct FakeLog {
+        opened: usize,
+        plays: Vec<u64>,
+        pauses: usize,
+        position: u64,
+        mode: FakeMode,
+        dropped: bool,
+    }
+
+    type Shared = std::rc::Rc<std::cell::RefCell<FakeLog>>;
+
+    struct FakeTrack(Shared);
+
+    impl crate::ui::player::Track for FakeTrack {
+        fn play_from(&mut self, ms: u64) -> bool {
+            let mut log = self.0.borrow_mut();
+            log.plays.push(ms);
+            log.position = ms;
+            log.mode = FakeMode::Playing;
+            true
+        }
+
+        fn pause(&mut self) {
+            let mut log = self.0.borrow_mut();
+            log.pauses += 1;
+            log.mode = FakeMode::Paused;
+        }
+
+        fn position_ms(&mut self) -> Option<u64> {
+            Some(self.0.borrow().position)
+        }
+
+        fn stopped(&mut self) -> bool {
+            self.0.borrow().mode == FakeMode::Stopped
+        }
+    }
+
+    impl Drop for FakeTrack {
+        fn drop(&mut self) {
+            self.0.borrow_mut().dropped = true;
+        }
+    }
+
+    fn fake_player() -> (CardsUi, Shared) {
+        let log = Shared::default();
+        let shared = log.clone();
+        let open: crate::ui::player::Opener = Box::new(move |_| {
+            shared.borrow_mut().opened += 1;
+            Some(Box::new(FakeTrack(shared.clone())))
+        });
+        (CardsUi::with_opener(open), log)
+    }
+
+    /// A silent recording as the phone's recorder writes it (16-bit, 16 kHz, stereo).
+    fn silent_wav(path: &std::path::Path, secs: u32) {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        for _ in 0..16_000 * secs * 2 {
+            w.write_sample(0i16).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    #[test]
+    fn a_finished_card_plays_its_recording() {
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("call.wav");
+        silent_wav(&wav, 3);
+        let mut card = ended_card(1, "Ayşe Örnek");
+        card.archive = Some(dir.path().to_path_buf());
+        card.recording = Some(wav);
+        let (cards, log) = fake_player();
+        let mut h = window(cards, vec![card]);
+        // The length comes from the file before anything is opened.
+        h.get_by_label("0:00 / 0:03");
+        h.get_by_label("Klasörü aç");
+        assert_eq!(log.borrow().opened, 0);
+
+        h.get_by_label("\u{25b6}").click();
+        h.run_steps(2);
+        assert_eq!((log.borrow().opened, log.borrow().plays.clone()), (1, vec![0]));
+        // Playing: the time follows the track, and the button pauses.
+        log.borrow_mut().position = 1_500;
+        h.run_steps(2);
+        h.get_by_label("0:01 / 0:03");
+        h.get_by_label("\u{23f8}").click();
+        h.run_steps(2);
+        assert_eq!(log.borrow().pauses, 1);
+        // Play again goes on from where it was paused, on the same track.
+        h.get_by_label("\u{25b6}").click();
+        h.run_steps(2);
+        assert_eq!((log.borrow().opened, log.borrow().plays.clone()), (1, vec![0, 1_500]));
+
+        // The card is closed while it plays: the track goes (the sound stops).
+        assert!(!log.borrow().dropped);
+        h.state_mut().state.cards.clear();
+        h.run_steps(1);
+        assert!(log.borrow().dropped);
+    }
+
+    #[test]
+    fn a_recording_pauses_when_a_new_call_folds_its_card() {
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("call.wav");
+        silent_wav(&wav, 3);
+        let mut card = ended_card(1, "Ali Örnek");
+        card.recording = Some(wav);
+        let (cards, log) = fake_player();
+        let mut h = window(cards, vec![card]);
+        h.get_by_label("\u{25b6}").click();
+        h.run_steps(2);
+        log.borrow_mut().position = 2_000;
+        // The next call rings: the playing card folds, and its recording stops where it was.
+        h.state_mut().state.cards.push(talking_card());
+        h.run_steps(2);
+        assert_eq!((log.borrow().pauses, log.borrow().mode), (1, FakeMode::Paused));
+        assert!(!log.borrow().dropped, "the card is still there");
+        // Opened again, it goes on from there.
+        h.get_by_label("Aç").click();
+        h.run_steps(2);
+        h.get_by_label("0:02 / 0:03");
+        h.get_by_label("\u{25b6}").click();
+        h.run_steps(2);
+        assert_eq!(log.borrow().plays, vec![0, 2_000]);
+    }
+
+    #[test]
+    fn the_recording_plays_to_its_end_and_starts_over() {
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("call.wav");
+        silent_wav(&wav, 3);
+        let mut card = ended_card(1, "Ayşe Örnek");
+        card.recording = Some(wav);
+        let (cards, log) = fake_player();
+        let mut h = window(cards, vec![card]);
+        h.get_by_label("\u{25b6}").click();
+        h.run_steps(2);
+        // The device stops at the end: the row is back to "play" at 0:00, and the next play starts from the start.
+        {
+            let mut l = log.borrow_mut();
+            l.position = 3_000;
+            l.mode = FakeMode::Stopped;
+        }
+        h.run_steps(2);
+        h.get_by_label("0:00 / 0:03");
+        assert_eq!(log.borrow().pauses, 0, "a stopped device is not paused");
+        h.get_by_label("\u{25b6}").click();
+        h.run_steps(2);
+        assert_eq!(log.borrow().plays, vec![0, 0]);
+    }
+
+    /// Only a stopped device or the end of the recording ends playback: a passing state or a status call that failed
+    /// keeps the row playing where it was (the pause button still works). When the length is reached before the
+    /// device stops, the device is paused, so it does not play on behind "play".
+    #[test]
+    fn only_a_stopped_device_or_the_end_ends_playback() {
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("call.wav");
+        silent_wav(&wav, 3);
+        let mut card = ended_card(1, "Ayşe Örnek");
+        card.recording = Some(wav);
+        let (cards, log) = fake_player();
+        let mut h = window(cards, vec![card]);
+        h.get_by_label("\u{25b6}").click();
+        h.run_steps(2);
+        {
+            let mut l = log.borrow_mut();
+            l.position = 1_500;
+            l.mode = FakeMode::Unclear;
+        }
+        h.run_steps(2);
+        h.get_by_label("0:01 / 0:03");
+        h.get_by_label("\u{23f8}");
+        assert_eq!(log.borrow().pauses, 0);
+
+        // The device still says it plays at the length: the row ends at 0:00 and the device is paused.
+        {
+            let mut l = log.borrow_mut();
+            l.position = 3_000;
+            l.mode = FakeMode::Playing;
+        }
+        h.run_steps(2);
+        h.get_by_label("0:00 / 0:03");
+        h.get_by_label("\u{25b6}");
+        assert_eq!((log.borrow().pauses, log.borrow().mode), (1, FakeMode::Paused));
+    }
+
+    /// A card marked personal closes its recording in the frame the mark goes out, before the runtime deletes the
+    /// file (Windows does not delete a file an open device holds), and offers it no more. Both ways the mark goes: the
+    /// undo time runs out, or "Kapat" is pressed during it.
+    #[test]
+    fn a_card_marked_personal_closes_its_recording() {
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("call.wav");
+        silent_wav(&wav, 3);
+        for close in [false, true] {
+            let mut card = ended_card(1, "");
+            card.contact = None;
+            card.recording = Some(wav.clone());
+            let (cards, log) = fake_player();
+            let mut h = window(cards, vec![card]);
+            h.get_by_label("\u{25b6}").click();
+            h.run_steps(2);
+            h.get_by_label("\u{23f8}").click();
+            h.run_steps(2);
+            let undo_ends = if close { Instant::now() + PERSONAL_UNDO } else { Instant::now() };
+            h.state_mut().cards.forms.get_mut(&1).unwrap().personal_at = Some(undo_ends);
+            h.run_steps(1);
+            if close {
+                assert!(!log.borrow().dropped, "nothing is sent during the undo time");
+                h.get_by_label("Kapat").click();
+                h.run_steps(1);
+            }
+            let out = &h.state().out;
+            assert!(out.iter().any(|c| matches!(c, Command::MarkPersonal { card: 1 })), "{out:?}");
+            assert!(log.borrow().dropped, "closed in the frame the mark went out (close: {close})");
+            h.run_steps(1);
+            assert!(h.query_by_label("\u{25b6}").is_none() && h.query_by_label("\u{23f8}").is_none());
+            assert_eq!(log.borrow().opened, 1);
+        }
+    }
+
+    #[test]
+    fn a_recording_that_cannot_be_played_says_so_and_offers_the_system_player() {
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("call.wav");
+        silent_wav(&wav, 3);
+        let mut card = ended_card(1, "Ayşe Örnek");
+        card.recording = Some(wav);
+        let mut h = window(CardsUi::with_opener(Box::new(|_| None)), vec![card]);
+        assert!(h.query_by_label("Kayıt çalınamadı.").is_none());
+        h.get_by_label("\u{25b6}").click();
+        h.run_steps(2);
+        h.get_by_label("Kayıt çalınamadı.");
+        h.get_by_label("Oynatıcıda aç");
+    }
+
+    #[test]
+    fn no_player_without_a_recording_file() {
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("call.wav");
+        silent_wav(&wav, 3);
+        let none = ended_card(1, "Ali Örnek");
+        let mut gone = ended_card(2, "Can Örnek");
+        gone.recording = Some(dir.path().join("discarded.wav"));
+        // A call still going on has no recording to play yet, even if one is named.
+        let mut live = talking_card();
+        live.recording = Some(wav);
+        for card in [none, gone, live] {
+            let (cards, log) = fake_player();
+            let h = window(cards, vec![card]);
+            assert!(h.query_by_label("\u{25b6}").is_none());
+            assert!(h.query_by_label_contains(" / 0:0").is_none());
+            assert_eq!(log.borrow().opened, 0);
+        }
     }
 }

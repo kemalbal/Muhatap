@@ -5,7 +5,9 @@
 //! - `wizard` (first start, language step), `wizard-downloads` (one button, total and per-item progress),
 //!   `wizard-failed` (a download that fails with a plain reason);
 //! - `settings` (all sections; About is the last one);
-//! - call cards: `known`, `unknown`, `joined`, `compact`, `ended`, `all`;
+//! - call cards: `known`, `unknown`, `joined`, `compact`, `ended`, `all`; `stack` (a call going on above an older
+//!   finished conversation without a note, folded); `player` (a finished call with its recording, a 65 s silent WAV
+//!   written under the system temp dir at start);
 //! - contact list: `list` (Bugün with every section and the contacted-today fold), `list-all` (nothing due, so
 //!   the list opens on Tümü), `list-open` (a due contact open with its timeline and form, and a notice),
 //!   `list-detail` (the same without the notice), `list-done` (everyone due was contacted), `list-empty` (the
@@ -617,6 +619,7 @@ fn known_card(id: u64, live: bool) -> Card {
         transcript_status: if live { String::new() } else { "Kalıcı döküm hazırlanıyor…".into() },
         transcript_path: None,
         archive: None,
+        recording: None,
         summary: (!live).then(|| "Müşteri 3+1 ile ilgileniyor, yarın öğleden sonra ofise gelecek.".into()),
         message: None,
         demo: false,
@@ -680,6 +683,46 @@ fn ended_card(id: u64) -> Card {
     c
 }
 
+/// A conversation that ended a quarter of an hour ago, its details not entered: under a newer call it is folded.
+fn finished_card(id: u64) -> Card {
+    let mut c = known_card(id, false);
+    c.number = "+905550000024".into();
+    c.display_number = "0555 000 00 24".into();
+    if let Some(v) = c.contact.as_mut() {
+        v.name = "Mert Örnek".into();
+    }
+    c.started = Local::now() - Dur::minutes(16);
+    c.answered_at = Some(c.started);
+    c.ended_at = Some(c.started + Dur::seconds(95));
+    c
+}
+
+/// The recording of the `player` scene, written when the preview starts.
+fn preview_recording() -> std::path::PathBuf {
+    std::env::temp_dir().join("muhatap-ui-preview").join("call-player").join("call.wav")
+}
+
+/// `secs` of silence as the phone's recorder writes it: PCM, 16-bit, 16 kHz, stereo.
+fn write_silent_wav(path: &std::path::Path, secs: u32) -> anyhow::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 16_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(path, spec)?;
+    let mut samples = w.get_i16_writer(16_000 * secs * 2);
+    for _ in 0..16_000 * secs * 2 {
+        samples.write_sample(0);
+    }
+    samples.flush()?;
+    w.finalize()?;
+    Ok(())
+}
+
 fn base_state() -> AppState {
     let mut activity = std::collections::VecDeque::new();
     for line in [
@@ -725,6 +768,14 @@ fn scene_state(scene: &str) -> AppState {
         "compact" => st.cards = vec![compact_card(1)],
         "ended" => st.cards = vec![ended_card(1)],
         "all" => st.cards = vec![ended_card(1), compact_card(2), unknown_card(3), known_card(4, true)],
+        "stack" => st.cards = vec![finished_card(1), known_card(2, true)],
+        "player" => {
+            let mut card = known_card(1, false);
+            card.archive = preview_recording().parent().map(std::path::Path::to_path_buf);
+            card.recording = Some(preview_recording());
+            card.transcript_status = "Döküm kaydedildi".into();
+            st.cards = vec![card];
+        }
         "list" | "list-all" | "list-done" | "list-open" | "list-detail" | "list-phoneless" | "list-nodate" => {
             let mut list = fake_list();
             let now = Local::now().naive_local();
@@ -851,6 +902,9 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| std::env::temp_dir().join("muhatap-ui-preview"));
     if scene.starts_with("import") {
         return run_import_scene(&tmp, scene == "import");
+    }
+    if scene == "player" {
+        write_silent_wav(&preview_recording(), 65)?;
     }
     let paths = Paths::under(tmp.join("cfg"), tmp.join("local"));
     let wizard = scene == "wizard";

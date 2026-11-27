@@ -23,10 +23,12 @@
 //!   with 0 s = not reached. Compact cards close 8 s after the end unless dirty. If reached and
 //!   after-call transcription applies, wait ~15 s for the recorder's WAV, pull it, transcribe,
 //!   save into the call's archive folder (`calls/…`, see `store::archive`), optionally summarise.
-//! - A new call ends older calls and hides the cards that are not dirty. A hidden (or user-closed) card stays in
-//!   the machine until its call ended, its duration is known, its after-call job is done and its note is written;
-//!   the UI only ever sees the visible cards. A note saved during a call is staged and written once (and replaced,
-//!   not added again, when the archive link arrives later).
+//! - A new call ends older calls and hides their cards, except dirty ones and those of a finished conversation whose
+//!   note is not given yet (the user fills it in after the next call started; such a card goes when the call log
+//!   says nobody answered after all). A hidden (or user-closed) card stays in the machine until its call ended, its
+//!   duration is known, its after-call job is done and its note is written; the UI only ever sees the visible cards.
+//!   A note saved during a call is staged and written once (and replaced, not added again, when the archive link
+//!   arrives later).
 //! - The phone connection lost during a call: the card says so and the call ends after five minutes unless the
 //!   phone comes back.
 //! - "Talked" / "no answer" are never chosen by the user: `reached` comes from the call log.
@@ -156,6 +158,10 @@ pub struct Card {
     pub transcript_path: Option<PathBuf>,
     /// The call's archive folder (audio, transcript, live text, summary, `call.json`).
     pub archive: Option<PathBuf>,
+    /// The call's recording (`call.wav` in the archive folder) once it is complete there, about 20 s after the call
+    /// ended, so the card can play it. The file may still go later (a personal mark discards it): the card checks
+    /// that it exists before it offers the player.
+    pub recording: Option<PathBuf>,
     pub summary: Option<String>,
     /// One-line feedback for the user ("Added to contacts", "Marked personal", errors). A failed save reads
     /// "Could not save: <plain reason>"; [`save_failure`] tells the reason.

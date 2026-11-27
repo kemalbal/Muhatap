@@ -190,6 +190,11 @@ pub enum Event {
         card: CardId,
         folder: PathBuf,
     },
+    /// The call's recording is complete in its archive folder, so the card can play it.
+    Recording {
+        card: CardId,
+        path: PathBuf,
+    },
 }
 
 /// Everything the after-call worker needs, copied out of the card.
@@ -586,6 +591,9 @@ struct Meta {
     waiting: bool,
     /// Closed by the user or superseded while work was left: not shown, removed once [`CallMachine::finished`].
     hidden_at: Option<DateTime<Local>>,
+    /// Kept on screen by a newer call only because it awaits its note ([`CallMachine::awaits_note`]), not because
+    /// the user typed into it. When the call log then says nobody answered, it leaves the screen after all.
+    kept_for_note: bool,
     /// The phone's event stream ended while this call was going on.
     connection_lost_at: Option<DateTime<Local>>,
     close_at: Option<DateTime<Local>>,
@@ -692,7 +700,7 @@ impl CallMachine {
                 }
             }
             Event::Tick => self.tick(now, &mut fx),
-            Event::DurationRead { card, duration } => self.duration_read(card, duration, &mut fx),
+            Event::DurationRead { card, duration } => self.duration_read(card, duration, now, &mut fx),
             Event::Live { card, event } => {
                 if let Some(c) = self.cards.iter_mut().find(|c| c.id == card) {
                     apply_live(&mut c.live, event);
@@ -759,6 +767,11 @@ impl CallMachine {
                 }
                 self.maybe_save(card, &mut fx);
                 self.finish_if_hidden(card, &mut fx);
+            }
+            Event::Recording { card, path } => {
+                if let Some(c) = self.cards.iter_mut().find(|c| c.id == card) {
+                    c.recording = Some(path);
+                }
             }
             Event::Transcript { card, status, path, summary } => {
                 if let Some((c, meta)) = parts(&mut self.cards, &mut self.meta, card) {
@@ -993,6 +1006,7 @@ impl CallMachine {
             transcript_status: String::new(),
             transcript_path: None,
             archive: None,
+            recording: None,
             summary: None,
             message: None,
             demo: false,
@@ -1004,19 +1018,46 @@ impl CallMachine {
         id
     }
 
-    /// A new call ends every older call still open. Cards the user did not type into leave the screen, but they stay
-    /// in the machine until their duration, archive link and note are written (a quick next call must not lose them).
-    /// Dirty cards stay on screen; their call is over.
+    /// A new call ends every older call still open. An older card stays on screen when the user still has something
+    /// to do on it: a dirty card, and the card of a finished conversation whose note is not given yet
+    /// ([`Self::awaits_note`]). The user must be able to fill in a finished conversation's card after the next call
+    /// started; hiding it would write its row without a note. Every other card (a missed call, a compact card, one
+    /// marked personal or whose note was saved) leaves the screen, but stays in the machine until its duration,
+    /// archive link and note are written (a quick next call must not lose them). A card kept only for its note
+    /// leaves later if the call log says nobody answered ([`Self::duration_read`]), so a row of unanswered outgoing
+    /// calls dialled one after the other does not pile up.
     fn supersede(&mut self, now: DateTime<Local>, fx: &mut Vec<Effect>) {
         self.active = None;
         let ids: Vec<CardId> = self.cards.iter().map(|c| c.id).collect();
         for id in ids {
             self.end_card(id, now, fx);
-            if self.card(id).is_some_and(|c| !c.dirty) {
-                self.hide(id, now);
-                self.finish_if_hidden(id, fx);
+            // Ending it may have removed a card that was already hidden and had nothing left to do.
+            if self.card(id).is_none_or(|c| c.dirty) {
+                continue;
             }
+            if self.awaits_note(id) {
+                if let Some(m) = self.meta.get_mut(&id) {
+                    m.kept_for_note = true;
+                }
+                continue;
+            }
+            self.hide(id, now);
+            self.finish_if_hidden(id, fx);
         }
+    }
+
+    /// The card's call ended and the user has not given its note yet, on a card that takes one: full (not compact),
+    /// not marked personal, still on screen, no note staged, and its call was a conversation or may have been one.
+    /// After [`Self::end_card`] only a call nobody can have answered (it rang and stopped) is `reached == Some(false)`
+    /// at once; an outgoing call, an answered or rejected waiting call and a call whose phone went away stay unknown
+    /// until the call log is read, and keep their card meanwhile.
+    fn awaits_note(&self, id: CardId) -> bool {
+        let (Some(card), Some(meta)) = (self.card(id), self.meta.get(&id)) else { return false };
+        !card.compact
+            && !meta.personal
+            && meta.hidden_at.is_none()
+            && meta.staged.is_none()
+            && card.reached != Some(false)
     }
 
     fn end_card(&mut self, id: CardId, now: DateTime<Local>, fx: &mut Vec<Effect>) {
@@ -1057,7 +1098,7 @@ impl CallMachine {
         self.finish_if_hidden(id, fx);
     }
 
-    fn duration_read(&mut self, id: CardId, duration: Option<u32>, fx: &mut Vec<Effect>) {
+    fn duration_read(&mut self, id: CardId, duration: Option<u32>, now: DateTime<Local>, fx: &mut Vec<Effect>) {
         let Some((card, meta)) = parts(&mut self.cards, &mut self.meta, id) else { return };
         meta.duration_checked = true;
         if let Some(d) = duration {
@@ -1071,6 +1112,8 @@ impl CallMachine {
                 }
             }
         }
+        // Kept on screen by a newer call only for its note, but nobody answered: it leaves as a missed call would.
+        let not_answered = meta.kept_for_note && card.reached == Some(false) && !card.dirty;
         let key = match duration {
             Some(_) if card.reached == Some(false) => "act.not_answered",
             Some(_) => "act.duration",
@@ -1081,6 +1124,9 @@ impl CallMachine {
         fx.push(Effect::Activity(line));
         self.maybe_after_call(id, fx);
         self.maybe_save(id, fx);
+        if not_answered {
+            self.hide(id, now);
+        }
         self.finish_if_hidden(id, fx);
     }
 
@@ -1637,29 +1683,159 @@ mod tests {
     }
 
     #[test]
-    fn new_call_closes_clean_cards_but_keeps_dirty_ones() {
-        let mut m = machine();
+    fn new_call_hides_clean_cards_but_keeps_dirty_ones() {
+        let mut m = contacts_only();
         // Card 1: dirty, ended.
         offhook(&mut m, known(), at(0));
         m.handle(Event::SetDirty { card: 1, dirty: true }, at(1));
         m.handle(Event::Idle, at(10));
-        // Card 2: clean, ended (card 1 survives its arrival because it is dirty).
-        ring(&mut m, known(), at(20));
-        offhook(&mut m, known(), at(21));
+        // Card 2: a compact card (the phone book only), clean, ended; card 1 survives its arrival because it is dirty.
+        ring(&mut m, phone_book(), at(20));
+        offhook(&mut m, phone_book(), at(21));
         m.handle(Event::Idle, at(30));
         assert_eq!(m.cards().len(), 2);
         // A third call arrives.
         ring(&mut m, known(), at(40));
-        let ids: Vec<_> = m.visible_cards().iter().map(|c| c.id).collect();
-        assert_eq!(ids, vec![1, 3], "the clean card closed, the dirty one stayed");
+        assert_eq!(shown(&m), vec![1, 3], "the clean card left, the dirty one stayed");
         // Card 2 still waits for its duration before it is logged (4.3: back-to-back calls keep it).
         assert!(m.card(2).is_some());
         let fx = m.handle(Event::DurationRead { card: 2, duration: Some(9) }, at(41));
-        let fx2 = m.handle(Event::Transcript { card: 2, status: String::new(), path: None, summary: None }, at(42));
-        let logged =
-            |fx: &[Effect]| has(fx, |e| matches!(e, Effect::LogUnsaved(c) if c.id == 2 && c.duration_sec == Some(9)));
-        assert!(logged(&fx) || logged(&fx2));
+        assert!(has(&fx, |e| matches!(e, Effect::LogUnsaved(c) if c.id == 2 && c.duration_sec == Some(9))));
         assert!(m.card(2).is_none());
+    }
+
+    /// The ids of the cards the UI shows, oldest first.
+    fn shown(m: &CallMachine) -> Vec<CardId> {
+        m.visible_cards().iter().map(|c| c.id).collect()
+    }
+
+    fn dial_other(m: &mut CallMachine, now: DateTime<Local>) -> Vec<Effect> {
+        let lookup = Lookup { display_number: "0555 000 00 02".into(), ..Default::default() };
+        m.handle(Event::Offhook { number: OTHER.into(), lookup }, now)
+    }
+
+    /// The user's report: a call ended, its details were not entered yet, and the next call took its card away. The
+    /// card of a finished conversation stays until its note is written or the user closes it.
+    #[test]
+    fn a_finished_conversation_keeps_its_card_when_the_next_call_comes() {
+        let mut m = machine();
+        ring(&mut m, known(), at(0));
+        offhook(&mut m, known(), at(2));
+        end_call(&mut m);
+        let fx = ring_other(&mut m, at(40));
+        let cards: Vec<_> = m.visible_cards().iter().map(|c| (c.id, c.phase)).collect();
+        assert_eq!(cards, vec![(1, CallPhase::Ended), (2, CallPhase::Ringing)]);
+        assert!(!has(&fx, |e| matches!(e, Effect::LogUnsaved(_))), "its row is not written without the note");
+        // The after-call job ends during the next call: the card still waits for the user.
+        let fx = m.handle(Event::Transcript { card: 1, status: String::new(), path: None, summary: None }, at(60));
+        assert!(!has(&fx, |e| matches!(e, Effect::LogUnsaved(_))));
+        assert_eq!(shown(&m), vec![1, 2]);
+        // The note written now goes into the first call's row.
+        let fx = m.handle(Event::NoteStaged { card: 1, note: note("geri arayacak") }, at(70));
+        assert!(has(&fx, |e| matches!(e, Effect::SaveRecord { card, note, .. }
+            if card.id == 1 && card.duration_sec == Some(25) && note.note == "geri arayacak")));
+    }
+
+    #[test]
+    fn a_missed_call_leaves_when_the_next_call_comes() {
+        let mut m = machine();
+        ring(&mut m, known(), at(0));
+        m.handle(Event::Idle, at(20));
+        let fx = ring_other(&mut m, at(30));
+        assert_eq!(shown(&m), vec![2]);
+        assert!(has(&fx, |e| matches!(e, Effect::LogUnsaved(c) if c.id == 1 && c.reached == Some(false))));
+        assert!(m.card(1).is_none());
+    }
+
+    /// The next number is dialled before the call log was read: the first call may have been a talk, so its card
+    /// stays, until the call log says nobody answered. Text typed into it keeps it.
+    #[test]
+    fn an_unanswered_outgoing_call_leaves_once_the_call_log_says_so() {
+        let mut m = machine();
+        offhook(&mut m, known(), at(0));
+        m.handle(Event::Idle, at(20));
+        dial_other(&mut m, at(25));
+        assert_eq!(shown(&m), vec![1, 2]);
+        let fx = m.handle(Event::DurationRead { card: 1, duration: Some(0) }, at(26));
+        assert_eq!(shown(&m), vec![2], "nobody answered: it goes as a missed call would");
+        assert!(has(&fx, |e| matches!(e, Effect::LogUnsaved(c) if c.id == 1 && c.reached == Some(false))));
+
+        // The same, but the user typed into it before the call log answered.
+        let mut m = machine();
+        offhook(&mut m, known(), at(0));
+        m.handle(Event::Idle, at(20));
+        dial_other(&mut m, at(25));
+        m.handle(Event::SetDirty { card: 1, dirty: true }, at(26));
+        let fx = m.handle(Event::DurationRead { card: 1, duration: Some(0) }, at(27));
+        assert_eq!(shown(&m), vec![1, 2]);
+        assert!(!has(&fx, |e| matches!(e, Effect::LogUnsaved(_))));
+
+        // Answered after all: it stays for its note.
+        let mut m = machine();
+        offhook(&mut m, known(), at(0));
+        m.handle(Event::Idle, at(20));
+        dial_other(&mut m, at(25));
+        m.handle(Event::DurationRead { card: 1, duration: Some(14) }, at(26));
+        assert_eq!(shown(&m), vec![1, 2]);
+        assert_eq!(m.card(1).unwrap().reached, Some(true));
+    }
+
+    #[test]
+    fn a_card_whose_note_was_saved_leaves_when_the_next_call_comes() {
+        let mut m = machine();
+        ring(&mut m, known(), at(0));
+        offhook(&mut m, known(), at(2));
+        m.handle(Event::NoteStaged { card: 1, note: note("teklif istedi") }, at(10));
+        let fx = end_call(&mut m);
+        assert!(has(&fx, |e| matches!(e, Effect::SaveRecord { .. })));
+        ring_other(&mut m, at(40));
+        assert_eq!(shown(&m), vec![2]);
+        assert!(m.card(1).is_some(), "it stays in the machine until its row is written and its after-call is done");
+    }
+
+    #[test]
+    fn a_compact_card_leaves_when_the_next_call_comes() {
+        let mut m = contacts_only();
+        ring(&mut m, phone_book(), at(0));
+        offhook(&mut m, phone_book(), at(2));
+        end_call(&mut m);
+        // Before its own 8 s are over.
+        let fx = ring_other(&mut m, at(33));
+        assert_eq!(shown(&m), vec![2]);
+        assert!(has(&fx, |e| matches!(e, Effect::LogUnsaved(c) if c.id == 1)));
+    }
+
+    #[test]
+    fn an_answered_call_of_an_unknown_number_keeps_its_card() {
+        // Not in the contacts: the card offers to add it, and takes a note once it is added.
+        let mut m = machine();
+        ring(&mut m, unknown(), at(0));
+        offhook(&mut m, unknown(), at(2));
+        end_call(&mut m);
+        ring_other(&mut m, at(40));
+        assert_eq!(shown(&m), vec![1, 2]);
+        // A number that could not be read (the phone connected during the call): the user still has to pick it.
+        let mut m = machine();
+        let call = JoinedCall { number: String::new(), direction: None, started: at(0), answered_at: None };
+        m.handle(Event::Joined { call, lookup: Lookup::default() }, at(0));
+        m.handle(Event::Idle, at(30));
+        let fx = ring_other(&mut m, at(40));
+        assert_eq!(shown(&m), vec![1, 2]);
+        assert!(m.card(1).unwrap().number_unknown);
+        assert!(!has(&fx, |e| matches!(e, Effect::LogUnsaved(_))));
+    }
+
+    #[test]
+    fn the_recording_reaches_the_card() {
+        let mut m = machine();
+        offhook(&mut m, known(), at(0));
+        end_call(&mut m);
+        let path = PathBuf::from("calls").join("call.wav");
+        let fx = m.handle(Event::Recording { card: 1, path: path.clone() }, at(50));
+        assert!(fx.is_empty(), "{fx:?}");
+        assert_eq!(m.card(1).unwrap().recording, Some(path.clone()));
+        // A card that is gone is ignored.
+        assert!(m.handle(Event::Recording { card: 99, path }, at(51)).is_empty());
     }
 
     const OTHER: &str = "+905550000002";
@@ -1701,6 +1877,24 @@ mod tests {
         assert!(!has(&fx, |e| matches!(e, Effect::AfterCall(_))));
         let fx = m.handle(Event::DurationRead { card: 1, duration: Some(59) }, at(62));
         assert!(has(&fx, |e| matches!(e, Effect::AfterCall(j) if j.card == 1)));
+    }
+
+    /// A waiting call is only known to be a talk once the call log answers. A call that comes before that keeps its
+    /// card, as for an outgoing call; rejected, it leaves as a missed call would.
+    #[test]
+    fn a_waiting_call_keeps_its_card_until_the_call_log_answers() {
+        let third = || Lookup { display_number: "0555 000 00 03".into(), ..Default::default() };
+        for (duration, after) in [(Some(20), vec![1, 2, 3]), (Some(0), vec![1, 3])] {
+            let mut m = machine();
+            ring(&mut m, known(), at(0));
+            offhook(&mut m, known(), at(1));
+            ring_other(&mut m, at(10));
+            m.handle(Event::Idle, at(60));
+            m.handle(Event::Ringing { number: "+905550000003".into(), lookup: third() }, at(65));
+            assert_eq!(shown(&m), vec![1, 2, 3], "before the call log, the waiting call may have been answered");
+            m.handle(Event::DurationRead { card: 2, duration }, at(66));
+            assert_eq!(shown(&m), after, "call log said {duration:?}");
+        }
     }
 
     #[test]
@@ -1830,13 +2024,15 @@ mod tests {
         let mut m = machine();
         offhook(&mut m, known(), at(0));
         m.handle(Event::Idle, at(30));
-        // The next call starts before the call log was read.
+        // The next call starts before the call log was read; the first card waits for its note.
         ring_other(&mut m, at(31));
-        assert_eq!(m.visible_cards().len(), 1);
-        assert!(m.card(1).is_some());
+        assert_eq!(shown(&m), vec![1, 2]);
         let fx = m.handle(Event::DurationRead { card: 1, duration: Some(28) }, at(32));
         assert!(has(&fx, |e| matches!(e, Effect::AfterCall(j) if j.card == 1 && j.duration_sec == Some(28))));
         let fx = m.handle(Event::Archive { card: 1, folder: PathBuf::from("call-1") }, at(40));
+        assert!(!has(&fx, |e| matches!(e, Effect::LogUnsaved(_))), "still on screen for its note");
+        // Closed without a note: the row has the duration and the archive link.
+        let fx = m.handle(Event::Close { card: 1 }, at(50));
         assert!(has(&fx, |e| matches!(e, Effect::LogUnsaved(c) if c.archive.is_some() && c.duration_sec == Some(28))));
     }
 

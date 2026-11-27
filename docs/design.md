@@ -90,6 +90,14 @@ gets a plain message instead of a half-working connection.
   again unless it is also a contact.
 - **Outcome:** "talked" and "no answer" are detected, never chosen. The card only offers outcomes the program cannot
   know; they come from the profile. A note and the next call date are on the card too.
+- **Several calls:** a new call ends the older ones. A finished conversation's card stays until its note is written
+  or the user closes it, so the next call never takes away a card whose details are not entered yet; missed calls,
+  compact cards, cards marked personal or with a saved note leave, and an outgoing call the call log reports as not
+  answered leaves then. The newest card is drawn full; older finished cards fold to two lines (who, when, what is
+  left to do) with "Aç" to open one again.
+- **Recording:** once the recording is in the call's archive folder (about 20 s after the call) the finished card
+  plays it: play/pause, a seek bar and the time, through Windows' own MCI (`ui/player.rs`). One recording plays at
+  a time, and it stops when its card closes. If it cannot be played, the card says so and offers Windows' player.
 
 #### Live transcript
 

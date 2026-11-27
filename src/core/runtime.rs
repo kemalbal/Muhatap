@@ -2447,6 +2447,9 @@ impl Shared {
         let mut meta = folder.read_meta().map_err(Failure::Fatal)?;
         match &meta.state {
             ArchiveState::Done => {
+                if folder.has_audio() {
+                    self.recording_ready(folder, card);
+                }
                 let t = folder.has(TRANSCRIPT_FILE).then(|| folder.file(TRANSCRIPT_FILE));
                 return Ok(Processed::AlreadyDone { transcript: t });
             }
@@ -2456,8 +2459,19 @@ impl Shared {
         }
         self.check_personal(folder, &meta.number)?;
         let pulled = self.ensure_audio(folder, &mut meta, card, fresh)?;
+        self.recording_ready(folder, card);
         claim.refresh();
         self.finish_claimed(folder, &mut meta, claim, card, pulled)
+    }
+
+    /// `call.wav` is complete in the folder: the card of the call can play it now, while the transcript is still
+    /// being made. A job the pending worker took up later (the phone was away) has no card of its own; the card still
+    /// linked to the folder gets the recording then, since it may stay on screen until its note is written.
+    fn recording_ready(self: &Arc<Self>, folder: &CallFolder, card: Option<u64>) {
+        let linked = || lock(&self.archives).iter().find(|(_, f)| f.path() == folder.path()).map(|(id, _)| *id);
+        if let Some(card) = card.or_else(linked) {
+            self.dispatch(Event::Recording { card, path: folder.audio() });
+        }
     }
 
     /// The rest of [`Self::process_claimed`] once `call.wav` is in the folder: the texts ([`Self::ensure_text`],
@@ -4708,6 +4722,30 @@ mod tests {
         last.update_meta(|m| m.state = ArchiveState::Done).unwrap();
         sh.forget_personal_call(10, Some(last.path().to_path_buf()));
         assert!(last.has_audio());
+    }
+
+    /// A recording the pending worker pulls later (the after-call job was postponed) still reaches the card linked
+    /// to its folder, which may wait on screen for its note; a folder no card is linked to tells no card.
+    #[test]
+    fn a_recording_pulled_later_reaches_its_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let sh = quiet_core(dir.path());
+        let data = sh.data_dir();
+        let start = Local::now() - chrono::Duration::minutes(30);
+        lock(&sh.machine).handle(Event::Ringing { number: "+905550000001".into(), lookup: Lookup::default() }, start);
+        let card = lock(&sh.machine).cards()[0].id;
+        let recording = |sh: &Arc<Shared>| lock(&sh.machine).cards()[0].recording.clone();
+
+        let other = pulled_folder(&data, "+905550000002", start - chrono::Duration::minutes(5), false);
+        other.update_meta(|m| m.state = ArchiveState::Done).unwrap();
+        assert!(matches!(sh.process_folder(&other), Ok(Processed::AlreadyDone { .. })));
+        assert_eq!(recording(&sh), None);
+
+        let folder = pulled_folder(&data, "+905550000001", start, false);
+        folder.update_meta(|m| m.state = ArchiveState::Done).unwrap();
+        lock(&sh.archives).insert(card, folder.clone());
+        assert!(matches!(sh.process_folder(&folder), Ok(Processed::AlreadyDone { .. })));
+        assert_eq!(recording(&sh), Some(folder.audio()));
     }
 
     /// core note 4, core checks 3 and 4: the phone's copy is deleted only once the call is known not to be personal:
