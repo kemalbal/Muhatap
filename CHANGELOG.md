@@ -5,6 +5,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0-beta.2] - 2026-11-27
+
 ### Added
 - Play a call's recording on its card: once the recording is in (about 20 s after the call), a play/pause button,
   a seek bar and the time sit next to "Klasörü aç". If it cannot be played, the card says so and opens it in

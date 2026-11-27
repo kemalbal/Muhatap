@@ -1,6 +1,6 @@
 [package]
 name = "muhatap"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 edition = "2024"
 description = "See who you're talking to: caller card, live transcript and call notes for Android phones, on your desktop"
 # Edition 2024 and let-chains need Rust 1.88; CI uses the stable toolchain of rust-toolchain.toml.
