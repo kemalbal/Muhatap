@@ -1520,6 +1520,7 @@ mod tests {
             shown: Vec::new(),
             followup: Default::default(),
             has_number: true,
+            whatsapp_id: String::new(),
         };
         let card = Card {
             id: 7,

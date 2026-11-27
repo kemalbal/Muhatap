@@ -9,12 +9,32 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - Play a call's recording on its card: once the recording is in (about 20 s after the call), a play/pause button,
   a seek bar and the time sit next to "Klasörü aç". If it cannot be played, the card says so and opens it in
   Windows' own player instead.
+- A WhatsApp button for a contact WhatsApp knows only by an ID (`…@lid` instead of a number, as in a chat that began
+  from an ad). No link opens such a chat, so the button opens WhatsApp and copies the name for its search. The
+  contact still comes up when it is due.
 
 ### Fixed
+- A WhatsApp ID (`…@lid`) in a phone column is no longer read as a phone number.
 - A finished conversation's card no longer disappears when the next call starts: it stays until its note is written
   or you close it. Older finished cards fold to two lines (who, when, what is left to do) with "Aç" to open them.
   This also holds for a waiting call and a call whose phone went away, until the call log says nobody answered.
 - The next-call date field's hint is no longer cut off.
+- The phone cleanup no longer deletes a recording that may be the only copy of a call's audio. Besides the copies
+  Muhatap has archived, it deletes only recordings the phone's call log shows as an unanswered try or a call with a
+  personal number, and only when the recording's name and its file time both match that call and every other call
+  at its time is also an unanswered try or a personal call. Every other recording stays on the phone and the log
+  names it. Before, a recording that no archived call claimed was deleted a day later, which lost the recordings of
+  two real calls whose folders said "no recording".
+  - A recording that may belong to an archived call without audio (no recording found, given up, or a `call.json`
+    that cannot be read) is kept, and the log says which call.
+  - Only recordings of the last four days go: after that the call log may have lost calls of their time.
+  - Nothing is deleted while the archive cannot be read, and no recording that no archived call takes while the call
+    log cannot be read. Personal numbers count only while the personal list can be read and no other computer has
+    transcribed from the same phone in the last two weeks; the log names such a computer.
+- A call made while the personal list (or, with "contacts only", the contact list) could not be read is found again
+  by the sweep once the list reads, so it is transcribed after all.
+- The sweep and a call joined midway use the computer's clock, like the recordings, so a phone whose clock is off
+  still gets the right recording for those calls.
 
 ## [0.2.0-beta.1] - 2026-11-27
 

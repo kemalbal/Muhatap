@@ -376,14 +376,40 @@ pub fn parse_folder_name(name: &str) -> Option<(DateTime<Local>, String)> {
 }
 
 /// Every archive folder whose start is at or after `since`, oldest first. Only month folders that can contain such
-/// a start are opened.
+/// a start are opened. A folder that cannot be read is left out; see [`list_folders_strict`].
 pub fn list_folders(data_dir: &Path, since: DateTime<Local>) -> Vec<Listed> {
+    scan_folders(data_dir, since, false).unwrap_or_default()
+}
+
+/// [`list_folders`] for a caller that must see every folder or none: an error when the archive (`calls`), one of
+/// its month folders or an entry cannot be read, or the data folder itself is not there (a drive that is not
+/// mounted yet). A data folder without `calls` is an empty archive. The phone cleanup must not act on a listing with
+/// folders missing: it would take their recordings for no one's.
+pub fn list_folders_strict(data_dir: &Path, since: DateTime<Local>) -> std::io::Result<Vec<Listed>> {
+    scan_folders(data_dir, since, true)
+}
+
+fn scan_folders(data_dir: &Path, since: DateTime<Local>, strict: bool) -> std::io::Result<Vec<Listed>> {
+    // Lenient: what cannot be read is skipped. Strict: the first error ends the listing.
+    fn entries(dir: &Path, strict: bool) -> std::io::Result<Vec<std::fs::DirEntry>> {
+        match std::fs::read_dir(dir) {
+            Ok(it) if strict => it.collect(),
+            Ok(it) => Ok(it.flatten().collect()),
+            Err(e) if strict => Err(std::io::Error::new(e.kind(), format!("{}: {e}", dir.display()))),
+            Err(_) => Ok(Vec::new()),
+        }
+    }
     let root = data_dir.join("calls");
+    // A data folder with no call archived yet: an empty archive, not an unreadable one.
+    if strict
+        && std::fs::metadata(&root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && std::fs::metadata(data_dir).is_ok_and(|m| m.is_dir())
+    {
+        return Ok(Vec::new());
+    }
     let first_month = since.format("%Y-%m").to_string();
-    let mut months: Vec<PathBuf> = std::fs::read_dir(&root)
+    let mut months: Vec<PathBuf> = entries(&root, strict)?
         .into_iter()
-        .flatten()
-        .flatten()
         .filter(|e| e.file_name().to_string_lossy().as_ref() >= first_month.as_str())
         .map(|e| e.path())
         .filter(|p| p.is_dir())
@@ -391,7 +417,7 @@ pub fn list_folders(data_dir: &Path, since: DateTime<Local>) -> Vec<Listed> {
     months.sort();
     let mut out = Vec::new();
     for month in months {
-        for entry in std::fs::read_dir(&month).into_iter().flatten().flatten() {
+        for entry in entries(&month, strict)? {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some((start, digits)) = parse_folder_name(&name) else { continue };
             if start >= since && entry.path().is_dir() {
@@ -400,7 +426,7 @@ pub fn list_folders(data_dir: &Path, since: DateTime<Local>) -> Vec<Listed> {
         }
     }
     out.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.folder.path.cmp(&b.folder.path)));
-    out
+    Ok(out)
 }
 
 /// Folders whose `call.json` says `pending`, oldest first (look-back of 60 days).
@@ -591,6 +617,29 @@ mod tests {
         assert_eq!(second, first);
         let got = second.create(&meta(t, "+905321234567")).unwrap();
         assert_eq!(got.state, ArchiveState::Done);
+    }
+
+    /// The phone cleanup lists strictly: a data folder that is not there (a drive not mounted yet) is an error, not
+    /// an empty archive whose recordings no one claims.
+    #[test]
+    fn a_strict_listing_fails_when_the_archive_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let since = at(0, 0, 0) - chrono::Duration::days(1);
+        let missing = dir.path().join("not-mounted");
+        assert!(list_folders(&missing, since).is_empty());
+        assert!(list_folders_strict(&missing, since).is_err());
+        // No call archived yet: the data folder is there, `calls` is not.
+        assert_eq!(list_folders_strict(dir.path(), since).unwrap(), Vec::new());
+        // `calls` is a file, not a folder: it cannot be listed.
+        let odd = dir.path().join("odd");
+        std::fs::create_dir(&odd).unwrap();
+        std::fs::write(odd.join("calls"), b"").unwrap();
+        assert!(list_folders_strict(&odd, since).is_err());
+        let t = at(9, 0, 0);
+        CallFolder::locate(dir.path(), t, "+905321234567").create(&meta(t, "+905321234567")).unwrap();
+        let strict = list_folders_strict(dir.path(), since).unwrap();
+        assert_eq!(strict.len(), 1);
+        assert_eq!(strict, list_folders(dir.path(), since));
     }
 
     /// core-store.3: the worker's progress does not wipe the note the user saved while it pulled and transcribed.

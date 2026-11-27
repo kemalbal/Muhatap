@@ -2348,6 +2348,10 @@ impl ListUi {
             }
             RowAction::Call => self.dial(key, rc.now, out),
             RowAction::WhatsApp => {
+                if hidden_number(row) {
+                    // No link opens a chat WhatsApp knows only by an ID: the name goes to WhatsApp's search.
+                    ui.ctx().copy_text(row.summary.name.trim().to_string());
+                }
                 // Opening the chat records nothing: the form says to press Save once the message is sent.
                 self.enqueue(Asked::Other, Command::OpenWhatsApp { key: key.clone() });
                 if open && self.seen.as_ref().is_some_and(|(k, _)| *k == key) {
@@ -3029,16 +3033,28 @@ fn row_ui(ui: &mut Ui, row: &ListRow, rc: &RowCtx, touched: bool, open: bool, cu
     (act, rect)
 }
 
+/// A contact WhatsApp knows only by an ID: no number, so its WhatsApp button opens WhatsApp without a chat.
+fn hidden_number(row: &ListRow) -> bool {
+    (!row.has_number || row.summary.phone.trim().is_empty()) && !row.whatsapp_id.is_empty()
+}
+
 /// The row's buttons, right to left: with a phone Call, WhatsApp, Copy; without one the number (copies), "Aradım"
-/// and WhatsApp.
+/// and WhatsApp. Without a number only WhatsApp, when WhatsApp gave an ID instead of the number
+/// ([`ListRow::whatsapp_id`]).
 fn buttons(bar: &mut Ui, row: &ListRow, rc: &RowCtx, shown_number: &str) -> RowAction {
     let l = rc.l;
     let mut act = RowAction::None;
+    let h = Vec2::new(0.0, 28.0);
     if !row.has_number || row.summary.phone.trim().is_empty() {
+        if hidden_number(row) {
+            let whatsapp = bar.add(egui::Button::new(t(l, "list.whatsapp")).min_size(h));
+            if whatsapp.on_hover_text(t(l, "list.whatsapp_hidden_tip")).clicked() {
+                act = RowAction::WhatsApp;
+            }
+        }
         bar.label(theme::hint(t(l, "list.no_number")));
         return act;
     }
-    let h = Vec2::new(0.0, 28.0);
     match &rc.dial {
         Dial::Manual => {
             if bar.add(egui::Button::new(t(l, "list.whatsapp")).min_size(h)).clicked() {
@@ -3854,6 +3870,7 @@ mod tests {
             shown: Vec::new(),
             followup: Followup::default(),
             has_number: !phone.is_empty(),
+            whatsapp_id: String::new(),
         }
     }
 

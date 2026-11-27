@@ -28,7 +28,7 @@ use crate::config::{Config, ContactColumns, DialMode, EngineChoice, UiLanguage};
 use crate::leads::{CallFix, ContactSummary, Leads, LeadsError, ManualCall, Patch, STALE_CALL, STALE_KEY};
 use crate::paths::Paths;
 use crate::phone::device::{
-    CurrentCall, HELPERS_RETRY_AFTER, HelperReport, PhoneAudioSource, RecorderStatus, RemoteFile,
+    CallLogRow, CurrentCall, HELPERS_RETRY_AFTER, HelperReport, PhoneAudioSource, RecorderStatus, RemoteFile,
 };
 use crate::phone::{Adb, Device, PhoneError, PhoneEvent, adb, discovery, number};
 use crate::setup::catalog::{self, EngineVariant};
@@ -62,6 +62,17 @@ const RECORDING_LATE_SECS: i64 = 30;
 /// An incoming call whose answer time is unknown: its recording began while it rang, at most this long after the
 /// first ring.
 const RING_ALLOWANCE_SECS: i64 = 90;
+/// A recording kept on the phone for an archived call without audio may have begun this far from the times its
+/// folder gives ([`kept_for`]).
+const KEEP_SLACK_SECS: i64 = 300;
+/// A call-log row fits a recording whose name or end lies this much outside the row's times ([`fits_recording`]), and
+/// has a say in whether a recording goes when its call comes this close to the recording's time
+/// ([`around_recording`]).
+const FIT_SLACK_SECS: i64 = 15;
+/// The call log decides about a recording only while it finished at most this long ago ([`call_log_places`]).
+const EXPENDABLE_MAX_SECS: i64 = 4 * 86_400;
+/// After a call ends the recorder merges its two sides into the `.wav`: its last change comes up to this much later.
+const MERGE_SLACK_SECS: i64 = 120;
 /// Recordings archived for calls of this many days are not taken for another call.
 const TAKEN_LOOKBACK_DAYS: i64 = 8;
 /// Archived calls of this many days are checked for a phone copy that is still there.
@@ -100,7 +111,7 @@ const DEMO_UNANSWERED_OUTGOING: Duration = Duration::from_secs(6);
 const PENDING_RETRY_MIN: Duration = Duration::from_secs(60);
 const PENDING_RETRY_MAX: Duration = Duration::from_secs(10 * 60);
 /// With nothing pending, the archive worker still runs this often while the phone is connected: it deletes the phone
-/// recordings no call takes ([`unclaimed_recordings`]).
+/// recordings of unanswered and personal calls ([`expendable_recordings`]).
 const PHONE_CLEANUP_EVERY: Duration = Duration::from_secs(60 * 60);
 /// `config.toml` is compared with the file this often (a hand edit is applied without a restart).
 const CONFIG_CHECK_EVERY: Duration = Duration::from_secs(2);
@@ -580,36 +591,200 @@ fn joined_midway(direction_unknown: bool, started: DateTime<Local>, connected_at
     direction_unknown || connected_at.is_some_and(|t| started < t)
 }
 
-/// Recordings on the phone that no call takes, so they can go: finished more than [`archive::NO_RECORDING_AFTER`]
-/// ago (no new call searches for a recording that old), named by no archive folder (`named`), not the one a pending
-/// folder without audio would pick (`pending`), written by the recorder (`call_…`), and out of the sweep's reach. The
-/// sweep queues calls made while Muhatap was closed or the phone was away (a sleeping laptop leaves the recorder
-/// running), so a recording it may still queue stays: only one begun more than [`archive::SWEEP_MAX_DAYS`] ago, or
-/// before `swept_floor` goes. `swept_floor` is the [`sweep_floor`] once a sweep has completed in this phone session,
-/// `None` before: until then the calls since the newest archived one have no folders yet. These are the recordings
-/// of unanswered calls, of personal numbers and of calls the rule does not transcribe; they stayed on the phone for
-/// good before. Times are Unix seconds.
-fn unclaimed_recordings(
-    files: &[RemoteFile],
+/// The recordings on the phone the cleanup looks at: written by the recorder (`call_…`, with the time in the name),
+/// finished more than [`archive::NO_RECORDING_AFTER`] ago (no new call searches for one that old), named by no folder
+/// (`named`) and kept for no archived call without audio (`keep`, see [`keeps_its_recording`] and [`kept_for`]).
+/// Whether one of them goes is [`expendable_recordings`]'s call. Times are Unix seconds.
+fn cleanup_candidates<'a>(
+    files: &'a [RemoteFile],
     named: &HashSet<String>,
-    pending: &[CallWindow],
-    swept_floor: Option<i64>,
+    keep: &[CallWindow],
     now: i64,
-) -> Vec<String> {
-    let wanted: HashSet<String> =
-        pending.iter().filter_map(|call| pick_recording(files.to_vec(), *call, named)).map(|f| f.path).collect();
-    let recorders = |path: &str| path.rsplit('/').next().is_some_and(|name| name.starts_with("call_"));
-    // A recording may begin a few seconds before its call's log entry.
-    let began = |f: &RemoteFile| f.started.unwrap_or(f.mtime) + RECORDING_EARLY_SECS;
-    let out_of_reach = |f: &RemoteFile| {
-        now - began(f) >= archive::SWEEP_MAX_DAYS * 86_400 || swept_floor.is_some_and(|floor| began(f) < floor)
-    };
+) -> Vec<&'a RemoteFile> {
+    let kept: HashSet<&str> =
+        keep.iter().flat_map(|call| kept_for(files, *call, named)).map(|f| f.path.as_str()).collect();
     files
         .iter()
-        .filter(|f| now - f.mtime >= archive::NO_RECORDING_AFTER.num_seconds() && out_of_reach(f))
-        .filter(|f| recorders(&f.path) && !named.contains(&f.path) && !wanted.contains(&f.path))
+        .filter(|f| is_recorder_file(&f.path) && f.started.is_some())
+        .filter(|f| now - f.mtime >= archive::NO_RECORDING_AFTER.num_seconds())
+        .filter(|f| !named.contains(&f.path) && !kept.contains(f.path.as_str()))
+        .collect()
+}
+
+/// Whether the call log can still tell what a recording that finished at `mtime` was: it finished at most
+/// [`EXPENDABLE_MAX_SECS`] ago. The phone keeps only so many call-log rows per SIM card (500 on stock Android) and
+/// the user can delete rows, so after a while the row of a recording's own call may be gone while an unanswered try on
+/// the other SIM card next to it stays. An older recording is never deleted by what the call log shows.
+fn call_log_places(f: &RemoteFile, now: i64) -> bool {
+    now - f.mtime <= EXPENDABLE_MAX_SECS
+}
+
+/// Of the [`cleanup_candidates`], the recordings that go: the call log shows them as the recording of a call nobody
+/// talked in (no talk time: an unanswered try) or of a personal number (`personal`, which answers `false` while that
+/// is not known), and nothing else. A recording goes only when a call-log row fits it ([`fits_recording`]: its name
+/// and its last change both agree with the row, so a name read in another time zone fits nothing) and every row
+/// around it ([`around_recording`]) is such a call: a redial after an unanswered try, or a call waiting during a
+/// conversation, keeps it. Only recordings the call log still places go ([`call_log_places`]). Every other recording
+/// stays on the phone: one of a call the sweep never reached, one archived by another computer, one whose folder was
+/// lost or never made. Muhatap never deletes a recording because no call claims it; a recording no folder names is not
+/// proof that nobody needs it.
+fn expendable_recordings(
+    candidates: &[&RemoteFile],
+    rows: &[CallLogRow],
+    personal: impl Fn(&str) -> bool,
+    now: i64,
+) -> Vec<String> {
+    candidates
+        .iter()
+        .filter(|f| call_log_places(f, now))
+        .filter(|f| {
+            let Some(started) = f.started else { return false };
+            let near: Vec<&CallLogRow> = rows.iter().filter(|r| around_recording(f, started, r)).collect();
+            near.iter().any(|r| fits_recording(f, started, r))
+                && near.iter().all(|r| r.duration == 0 || (!r.number.is_empty() && personal(&r.number)))
+        })
         .map(|f| f.path.clone())
         .collect()
+}
+
+/// Whether a call-log row (on the computer's clock) is the call of a recording named after `started`: the name lies
+/// from [`FIT_SLACK_SECS`] before the call's start to its ring time after it (an incoming call is recorded from its
+/// answer), and the recording's last change from the call's talk time after its start to its ring time, talk time
+/// and the merge after it.
+fn fits_recording(f: &RemoteFile, started: i64, row: &CallLogRow) -> bool {
+    let at = row.date_ms.div_euclid(1000);
+    let talk = i64::from(row.duration);
+    (at - FIT_SLACK_SECS..=at + RING_ALLOWANCE_SECS + FIT_SLACK_SECS).contains(&started)
+        && (at + talk - FIT_SLACK_SECS..=at + RING_ALLOWANCE_SECS + talk + MERGE_SLACK_SECS).contains(&f.mtime)
+}
+
+/// Whether a call-log row's call (from its start to the end of its ring, talk time and the merge) overlaps a
+/// recording's own time (from its name to its last change), give or take [`FIT_SLACK_SECS`]. The recorder writes a
+/// file only while a call is on, and the name, the last change and the rows are on the same clock, so every call whose
+/// audio may be in the file overlaps it (a redial recorded into the same file, a call waiting during the
+/// conversation); a call before or after it does not.
+fn around_recording(f: &RemoteFile, started: i64, row: &CallLogRow) -> bool {
+    let at = row.date_ms.div_euclid(1000);
+    let end = at + RING_ALLOWANCE_SECS + i64::from(row.duration) + MERGE_SLACK_SECS;
+    at <= started.max(f.mtime) + FIT_SLACK_SECS && end >= started.min(f.mtime) - FIT_SLACK_SECS
+}
+
+/// A file the phone's recorder wrote (`call_…`); the cleanup deletes no other file.
+fn is_recorder_file(path: &str) -> bool {
+    path.rsplit('/').next().is_some_and(|name| name.starts_with("call_"))
+}
+
+/// Whether an archived call keeps the recordings that fit it on the phone ([`kept_for`]): it has no audio and is not
+/// done. A pending call is still looking for its recording; a call closed as having none, or given up, may have been
+/// closed wrongly (a search that missed the file, a recording matched to the wrong call and taken away from it by
+/// hand): its recording, if the phone still has one, is never deleted, since Muhatap cannot tell which of the two was
+/// wrong and the phone holds the only copy. A done call without audio was never to be transcribed after the call
+/// (only its live text is kept), so its recording goes as before.
+fn keeps_its_recording(state: &ArchiveState, has_audio: bool) -> bool {
+    !has_audio && *state != ArchiveState::Done
+}
+
+/// The recordings that an archived call keeping its recording ([`keeps_its_recording`]) keeps on the phone: the one
+/// [`pick_recording`] would take, and every other recording begun from [`KEEP_SLACK_SECS`] before the call to that
+/// long after its end (its start and ring time when the end is not known), by its name or by its last change (which
+/// does not depend on the time zone the name was read in). The match is loose on purpose: the
+/// phone's clock may be off the computer's, a call joined midway or a folder whose `call.json` cannot be read gives
+/// only rough times, and keeping a recording too many costs only space on the phone. Recordings another folder
+/// names (`named`) are that folder's.
+fn kept_for<'a>(files: &'a [RemoteFile], call: CallWindow, named: &HashSet<String>) -> Vec<&'a RemoteFile> {
+    let picked = pick_recording(files.to_vec(), call, named).map(|f| f.path);
+    let end = call.ended.or(call.duration.map(|d| call.started + d)).unwrap_or(call.started).max(call.started);
+    let near = (call.started - KEEP_SLACK_SECS)..=(end + RING_ALLOWANCE_SECS + KEEP_SLACK_SECS);
+    files
+        .iter()
+        .filter(|f| !named.contains(&f.path))
+        .filter(|f| {
+            picked.as_deref() == Some(f.path.as_str())
+                || near.contains(&f.started.unwrap_or(f.mtime))
+                || near.contains(&f.mtime)
+        })
+        .collect()
+}
+
+/// How far back the phone cleanup lists archive folders: [`PHONE_CLEANUP_DAYS`], or further when the phone still
+/// holds an older recording of the recorder, so that the folder naming it or fitting it is seen. A day of margin
+/// covers a call that rang, or was joined, well before its recording began.
+fn cleanup_since(files: &[RemoteFile], now: DateTime<Local>) -> DateTime<Local> {
+    let usual = now - chrono::Duration::days(PHONE_CLEANUP_DAYS);
+    files
+        .iter()
+        .filter(|f| is_recorder_file(&f.path))
+        .map(|f| f.started.unwrap_or(f.mtime).min(f.mtime))
+        .min()
+        .and_then(|t| DateTime::from_timestamp(t - 86_400, 0))
+        .map_or(usual, |t| t.with_timezone(&Local).min(usual))
+}
+
+/// What the archive says about the recordings on the phone, for the phone cleanup ([`phone_claims`]).
+#[derive(Debug, Default)]
+struct PhoneClaims {
+    /// Recordings a folder names (`phone_recording`).
+    named: HashSet<String>,
+    /// Calls that keep the recordings that fit them ([`kept_for`]).
+    keep: Vec<CallWindow>,
+    /// Of `keep`, the calls closed without audio (no recording found, given up) and the folders whose `call.json`
+    /// cannot be read, with the folder and why: a recording kept for one of them is reported in the log.
+    report: Vec<(CallWindow, PathBuf, String)>,
+    /// Folders with audio whose recording the phone still has: (folder, the recording on the phone, its size there).
+    archived: Vec<(CallFolder, String, u64)>,
+}
+
+/// Reads the archive `folders` for the phone cleanup. A folder whose `call.json` cannot be read (a failed write, a
+/// hand edit saved with a byte-order mark) keeps every recording begun near the time in its name, as a call of
+/// unknown state. Folders that began before [`PHONE_CLEANUP_DAYS`] are read only when a recording on the phone
+/// (`files`) lies within a day of them: one recording kept for good moves the listing back to it
+/// ([`cleanup_since`]), and every run would read the whole archive otherwise.
+fn phone_claims(folders: &[archive::Listed], files: &[RemoteFile], now: DateTime<Local>) -> PhoneClaims {
+    let usual = (now - chrono::Duration::days(PHONE_CLEANUP_DAYS)).timestamp();
+    let near_old: Vec<(i64, i64)> = files
+        .iter()
+        .filter(|f| is_recorder_file(&f.path))
+        .map(|f| (f.started.unwrap_or(f.mtime).min(f.mtime) - 86_400, f.mtime + 86_400))
+        .filter(|(from, _)| *from < usual)
+        .collect();
+    let on_phone: HashMap<&str, u64> = files.iter().map(|f| (f.path.as_str(), f.size)).collect();
+    let mut claims = PhoneClaims::default();
+    for listed in folders {
+        let start = listed.start.timestamp();
+        if start < usual && !near_old.iter().any(|(from, to)| (*from..=*to).contains(&start)) {
+            continue;
+        }
+        let folder = &listed.folder;
+        let has_audio = folder.has_audio();
+        let meta = match folder.read_meta() {
+            Ok(meta) => meta,
+            Err(e) => {
+                let window = CallWindow { started: start, answered: None, ended: None, duration: None, incoming: true };
+                claims.keep.push(window);
+                let audio = if has_audio { "call.wav is there" } else { "no audio" };
+                let why = format!("call.json cannot be read: {e:#}, {audio}");
+                claims.report.push((window, folder.path().to_path_buf(), why));
+                continue;
+            }
+        };
+        if keeps_its_recording(&meta.state, has_audio) {
+            let mut window = CallWindow::of(&meta);
+            if meta.started().is_none() {
+                window.started = start;
+            }
+            claims.keep.push(window);
+            if meta.state != ArchiveState::Pending {
+                let why = format!("{}, no audio", String::from(meta.state.clone()));
+                claims.report.push((window, folder.path().to_path_buf(), why));
+            }
+        }
+        let Some(remote) = meta.phone_recording else { continue };
+        if has_audio && let Some(&size) = on_phone.get(remote.as_str()) {
+            claims.archived.push((folder.clone(), remote.clone(), size));
+        }
+        claims.named.insert(remote);
+    }
+    claims
 }
 
 /// Whether the phone's recorder is wanted: calls are transcribed live or after the call. It records every call
@@ -790,9 +965,18 @@ pub(super) struct Shared {
     archives: Mutex<HashMap<u64, CallFolder>>,
     /// The sweep and pending-queue worker runs (one at a time).
     archive_worker: AtomicBool,
-    /// A sweep has completed since the phone connected: the calls made while it was away have their folders, so the
-    /// phone cleanup may delete recordings the sweep can no longer take ([`unclaimed_recordings`]).
+    /// A sweep has completed since the phone connected: the calls made while it was away have their folders, and the
+    /// worker stops sweeping until the next connect or [`Self::unsweep`].
     swept: AtomicBool,
+    /// Phone recordings already reported as kept for a call closed without audio ([`keeps_its_recording`]): the
+    /// cleanup runs every few minutes, the warning goes to the log once while Muhatap runs.
+    kept_reported: Mutex<HashSet<String>>,
+    /// A call went untranscribed because a list it is judged by could not be read ([`Self::unsweep`]): the next
+    /// completed sweep does not count, one after it does.
+    resweep: AtomicBool,
+    /// The call going on was looked up while such a list could not be read: its end unsweeps once more, so that a
+    /// sweep that ran during the call (before its call-log entry existed) does not count either.
+    unjudged_call: AtomicBool,
     /// The [`sweep_floor`] taken at connect, before the session's live calls add folders; the sweep reads from it
     /// until one completes ([`sweep_since`]). `None` once a sweep has completed.
     sweep_held: Mutex<Option<DateTime<Local>>>,
@@ -926,6 +1110,9 @@ impl Shared {
             archives: Mutex::new(HashMap::new()),
             archive_worker: AtomicBool::new(false),
             swept: AtomicBool::new(false),
+            kept_reported: Mutex::new(HashSet::new()),
+            resweep: AtomicBool::new(false),
+            unjudged_call: AtomicBool::new(false),
             sweep_held: Mutex::new(None),
             connected_at: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
@@ -1107,6 +1294,7 @@ impl Shared {
     fn lookup(&self, number: &str) -> Lookup {
         let cfg = self.cfg();
         let cc = cfg.default_country_code.as_str();
+        let mut contacts_stale = false;
         let (personal, personal_unknown, mut contact, recent_calls, count) = {
             let mut d = lock(&self.deps);
             for e in d.fill(&cfg, &self.paths) {
@@ -1115,7 +1303,9 @@ impl Shared {
             if let Some(b) = d.contacts.as_mut()
                 && let Err(e) = b.refresh()
             {
+                // The last good rows stay, but a contact added since is not among them.
                 log::warn!("refreshing contacts: {e:#}");
+                contacts_stale = true;
             }
             let (personal, personal_unknown) = d.personal(number);
             let contact = if number.is_empty() {
@@ -1138,6 +1328,12 @@ impl Shared {
         if let Some(n) = count {
             self.set_contacts_count(n);
         }
+        let t = &cfg.transcription;
+        let contacts_unknown = count.is_none() || contacts_stale;
+        if t.enabled && t.after_call && (personal_unknown || (t.contacts_only && contacts_unknown)) {
+            self.unjudged_call.store(true, Ordering::SeqCst);
+            self.unsweep();
+        }
         let phone_book_name = if number.is_empty() {
             None
         } else {
@@ -1146,6 +1342,17 @@ impl Shared {
         };
         let display_number = if number.is_empty() { String::new() } else { number::display(number, cc) };
         Lookup { personal, personal_unknown, contact, phone_book_name, recent_calls, display_number }
+    }
+
+    /// A call is going untranscribed because a list it is judged by cannot be read (the personal list, or the
+    /// contacts with "contacts only"): it gets no folder now, and only the sweep archives it, once the list reads
+    /// again. Until then the phone session counts as not swept, and the worker sweeps again from before the call
+    /// ([`Self::hold_sweep_floor`]). Its recording stays on the phone meanwhile: the cleanup deletes only recordings
+    /// the call log shows as unanswered or personal ([`expendable_recordings`]).
+    fn unsweep(&self) {
+        self.hold_sweep_floor();
+        self.resweep.store(true, Ordering::SeqCst);
+        self.swept.store(false, Ordering::SeqCst);
     }
 
     fn init_deps(&self) {
@@ -1225,7 +1432,12 @@ impl Shared {
                 let lookup = self.lookup(&number);
                 self.dispatch_from(Event::Offhook { number, lookup }, demo);
             }
-            PhoneEvent::Idle => self.dispatch_from(Event::Idle, demo),
+            PhoneEvent::Idle => {
+                if self.unjudged_call.swap(false, Ordering::SeqCst) {
+                    self.unsweep();
+                }
+                self.dispatch_from(Event::Idle, demo);
+            }
             PhoneEvent::Ready => self.activity(Activity::new("act.watcher_running")),
             PhoneEvent::Info(t) => log::info!("phone: {t}"),
             PhoneEvent::Connected(s) => log::debug!("watcher stream started for {s}"),
@@ -1788,11 +2000,12 @@ impl Shared {
         let opened = self.with_contact(key, |l, c| {
             let url = l.whatsapp_url(c, None)?;
             crate::cli::open_url(&url)?;
-            Ok(l.summary_of(c).name)
+            Ok((l.summary_of(c).name, l.whatsapp_hides_number(c)))
         });
         match opened {
-            Ok(name) => {
-                self.set_list_notice(true, text(lang, Text::WhatsAppOpened).to_string(), None);
+            Ok((name, hidden)) => {
+                let notice = if hidden { Text::WhatsAppOpenedFind } else { Text::WhatsAppOpened };
+                self.set_list_notice(true, text(lang, notice).to_string(), None);
                 self.activity(Activity::who("act.whatsapp", "", name));
             }
             Err(e) => self.set_list_notice(false, self.error_text(&e), None),
@@ -2680,7 +2893,12 @@ impl Shared {
     }
 
     /// Deletes the phone copies of recordings archived before (by an earlier version, or when a removal failed), and
-    /// the recordings no call takes ([`unclaimed_recordings`]).
+    /// the recordings the call log shows as unanswered or personal calls ([`expendable_recordings`]). Every other
+    /// recording stays on the phone and is reported in the log once a run: one that may belong to a call archived
+    /// without audio ([`keeps_its_recording`]; it is never attached to the call by itself), and one no archived call
+    /// takes. Nothing is deleted while the archive cannot be read, and no recording that no archived call takes while
+    /// the call log cannot be read. Personal calls count only while no other computer transcribes from the phone
+    /// ([`Self::alone_on_phone`]).
     fn remove_archived_from_phone(&self) {
         let Some(device) = lock(&self.device).clone() else { return };
         let files = match device.list_recordings() {
@@ -2693,36 +2911,116 @@ impl Shared {
         if files.is_empty() {
             return;
         }
-        let on_phone: HashMap<&str, u64> = files.iter().map(|f| (f.path.as_str(), f.size)).collect();
-        let mut named = HashSet::new();
-        let mut pending = Vec::new();
         let now = Local::now();
-        let folders = archive::list_folders(&self.data_dir(), now - chrono::Duration::days(PHONE_CLEANUP_DAYS));
-        for listed in &folders {
+        let folders = match archive::list_folders_strict(&self.data_dir(), cleanup_since(&files, now)) {
+            Ok(folders) => folders,
+            Err(e) => {
+                // A folder left out would leave its recording unclaimed: nothing is deleted until every one is read.
+                log::warn!("phone cleanup skipped, the archive cannot be read: {e}");
+                return;
+            }
+        };
+        let claims = phone_claims(&folders, &files, now);
+        for (folder, remote, size) in &claims.archived {
             if self.is_shutdown() {
                 return;
             }
-            let folder = &listed.folder;
-            let Ok(meta) = folder.read_meta() else { continue };
-            if meta.state == ArchiveState::Pending && !folder.has_audio() {
-                pending.push(CallWindow::of(&meta));
-            }
-            let Some(remote) = meta.phone_recording else { continue };
-            if let Some(&size) = on_phone.get(remote.as_str())
-                && folder.has_audio()
-            {
-                self.remove_from_phone(&device, folder, &remote, size);
-            }
-            named.insert(remote);
+            self.remove_from_phone(&device, folder, remote, *size);
         }
-        let swept_floor = self.swept.load(Ordering::SeqCst).then(|| sweep_floor(&folders, now).timestamp());
-        for remote in unclaimed_recordings(&files, &named, &pending, swept_floor, now.timestamp()) {
+        for (window, path, why) in &claims.report {
+            for f in kept_for(&files, *window, &claims.named) {
+                if lock(&self.kept_reported).insert(f.path.clone()) {
+                    log::warn!(
+                        "{} stays on the phone: it may be the recording of {} ({why}). Muhatap does not \
+                         attach it by itself; listen to it and attach or delete it by hand",
+                        f.path,
+                        path.display()
+                    );
+                }
+            }
+        }
+        let now_ts = now.timestamp();
+        let candidates = cleanup_candidates(&files, &claims.named, &claims.keep, now_ts);
+        let placed = candidates.iter().filter(|f| call_log_places(f, now_ts));
+        let (rows, personal) = match placed.map(|f| f.started.unwrap_or(f.mtime).min(f.mtime)).min() {
+            None => (Vec::new(), HashSet::new()),
+            Some(oldest) => {
+                let since = DateTime::from_timestamp(oldest - 86_400, 0).map_or(now, |t| t.with_timezone(&Local));
+                let rows = match device.call_log_since(since) {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        log::warn!("phone cleanup: reading the call log: {e:#}; no recording is deleted");
+                        return;
+                    }
+                };
+                let personal: HashSet<String> = if self.alone_on_phone(&device) {
+                    let cfg = self.cfg();
+                    let mut d = lock(&self.deps);
+                    for e in d.fill(&cfg, &self.paths) {
+                        log::warn!("{e}");
+                    }
+                    rows.iter().filter(|r| d.personal(&r.number) == (true, false)).map(|r| r.number.clone()).collect()
+                } else {
+                    HashSet::new()
+                };
+                (rows, personal)
+            }
+        };
+        let gone: HashSet<String> =
+            expendable_recordings(&candidates, &rows, |n| personal.contains(n), now_ts).into_iter().collect();
+        for f in candidates {
             if self.is_shutdown() {
                 return;
             }
-            match device.remove_recording(&remote) {
-                Ok(()) => log::info!("{remote} removed from the phone: no call takes it"),
-                Err(e) => log::warn!("removing {remote} from the phone: {e:#}"),
+            if gone.contains(&f.path) {
+                match device.remove_recording(&f.path) {
+                    Ok(()) => log::info!(
+                        "{} removed from the phone: the call log shows an unanswered or personal call",
+                        f.path
+                    ),
+                    Err(e) => log::warn!("removing {} from the phone: {e:#}", f.path),
+                }
+            } else if lock(&self.kept_reported).insert(f.path.clone()) {
+                let why = if call_log_places(f, now_ts) {
+                    "the call log does not show it as an unanswered or personal call"
+                } else {
+                    "it is over four days old, and by then the call log may have lost calls of its time"
+                };
+                log::warn!(
+                    "{} stays on the phone: no archived call has its audio, and {why}; check it by hand",
+                    f.path
+                );
+            }
+        }
+    }
+
+    /// Whether no other computer transcribes from the phone ([`Device::other_recording_hosts`]): only then does this
+    /// computer's personal list decide about a recording, as another one may keep a list this one does not, or still
+    /// need the recording. Not known (the phone did not list the markers) counts as another computer. The other
+    /// computers, and markers too old to count, are named in the log once a run.
+    fn alone_on_phone(&self, device: &Device) -> bool {
+        match device.other_recording_hosts() {
+            Ok(hosts) => {
+                for host in &hosts.stale {
+                    if lock(&self.kept_reported).insert(format!("stale host {host}")) {
+                        log::info!(
+                            "phone cleanup: computer {host} has not touched its marker on the phone for two weeks; \
+                             it is no longer waited for"
+                        );
+                    }
+                }
+                if !hosts.recent.is_empty() && lock(&self.kept_reported).insert(format!("hosts {:?}", hosts.recent)) {
+                    log::warn!(
+                        "phone cleanup: recordings of personal calls stay on the phone, as computer(s) {} also \
+                         transcribe from it and may need them",
+                        hosts.recent.join(", ")
+                    );
+                }
+                hosts.recent.is_empty()
+            }
+            Err(e) => {
+                log::warn!("phone cleanup: listing the other computers' markers: {e:#}; personal calls stay");
+                false
             }
         }
     }
@@ -3054,7 +3352,8 @@ impl Shared {
         }
         let sh = self.clone();
         let started = spawn("muhatap-archive", move || {
-            if sweep && sh.sweep_missed() {
+            // A call left untranscribed during this sweep may be missing from the call log it read.
+            if sweep && sh.sweep_missed() && !sh.resweep.swap(false, Ordering::SeqCst) {
                 *lock(&sh.sweep_held) = None;
                 sh.swept.store(true, Ordering::SeqCst);
             }
@@ -3120,7 +3419,7 @@ impl Shared {
     /// [`sweep_since`]) and creates a pending folder for every reached call that passes the after-call rule and has
     /// neither a folder nor a `calls.csv` record yet. Returns whether every such call has its folder now (with
     /// after-call transcription off there is none to make); `false` when the call log or the personal list could not
-    /// be read, a folder could not be made, or the core shut down meanwhile.
+    /// be read (or the contacts, with "contacts only"), a folder could not be made, or the core shut down meanwhile.
     fn sweep_missed(self: &Arc<Self>) -> bool {
         let cfg = self.cfg();
         if !(cfg.transcription.enabled && cfg.transcription.after_call) {
@@ -3144,10 +3443,12 @@ impl Shared {
         let known = archive::known_from_folders(&folders, &cc);
         let picked = {
             let mut d = lock(&self.deps);
+            let mut contacts_stale = false;
             if let Some(b) = d.contacts.as_mut()
                 && let Err(e) = b.refresh()
             {
                 log::warn!("refreshing contacts: {e:#}");
+                contacts_stale = true;
             }
             for e in d.fill(&cfg, &self.paths) {
                 log::warn!("{e}");
@@ -3158,6 +3459,11 @@ impl Shared {
                 return false;
             }
             let contacts_only = cfg.transcription.contacts_only;
+            if contacts_only && (d.contacts.is_none() || contacts_stale) {
+                // Fail closed: "contacts only" cannot tell which calls to archive without the current contacts.
+                log::warn!("sweep skipped: the contacts cannot be read and only contacts are transcribed");
+                return false;
+            }
             archive::select_sweep(&rows, &known, since.timestamp_millis(), &cc, |n| {
                 let contact = !n.is_empty() && d.contacts.as_ref().is_some_and(|b| b.find(n).is_some());
                 let (personal, _) = d.personal(n);
@@ -3674,50 +3980,331 @@ mod tests {
         }
     }
 
-    #[test]
-    fn recordings_no_call_takes_go_after_a_day() {
-        let day = archive::NO_RECORDING_AFTER.num_seconds();
-        let now = 10 * day;
-        let unanswered = on_phone("251120_100000", now - 2 * day, now - 2 * day + 30);
-        let archived = on_phone("251120_110000", now - 2 * day + 3_600, now - 2 * day + 3_900);
-        // A call made while Muhatap was closed, queued by the sweep: its folder waits for this recording.
-        let swept = on_phone("251121_090000", now - day - 7_200, now - day - 7_000);
-        let recent = on_phone("251129_100000", now - 600, now - 500);
-        let other =
-            RemoteFile { path: "/sdcard/Recordings/Muhatap/other.wav".into(), size: 1, mtime: 0, started: None };
-        let files = vec![unanswered.clone(), archived.clone(), swept.clone(), recent, other];
-        let named: HashSet<String> = [archived.path.clone()].into();
-        let pending = [outgoing(swept.started.unwrap(), Some(swept.mtime))];
-        // The newest archived call is the recent one: all older recordings are out of the sweep's reach.
-        let floor = Some(now - 600 - archive::SAME_CALL_SECS - 60);
-        assert_eq!(unclaimed_recordings(&files, &named, &pending, floor, now), vec![unanswered.path.clone()]);
-        // Without the pending folder the swept call's recording would be no one's.
-        assert_eq!(unclaimed_recordings(&files, &named, &[], floor, now), vec![unanswered.path, swept.path]);
+    /// A call-log row on the computer's clock: begun at `at` (Unix seconds), `duration` seconds talked.
+    fn row(at: i64, duration: u32, number: &str) -> CallLogRow {
+        CallLogRow { number: number.into(), date_ms: at * 1000, duration, kind: Some(2) }
     }
 
-    /// Phone note 1: a laptop slept over the weekend with the recorder running and the sweep at the reconnect failed
-    /// (or has not run yet). The weekend recordings are over a day old and no folder names them, but the next sweep
-    /// still queues their calls: they stay. Only one begun more than a week ago, beyond any sweep, goes.
+    /// Only a recording the call log shows as an unanswered try or a personal call goes; any doubt keeps it.
     #[test]
-    fn a_recording_the_sweep_may_still_take_stays() {
+    fn only_unanswered_and_personal_recordings_go() {
+        let t = 1_764_000_000;
+        let lead = "05321234567";
+        let home = "05559998877";
+        let unanswered = on_phone("a", t + 1, t + 35);
+        let business = on_phone("b", t + 1_000, t + 1_300);
+        let personal = on_phone("c", t + 5_000, t + 5_200);
+        let tried = on_phone("d", t + 9_000, t + 9_030);
+        let redial = on_phone("e", t + 9_041, t + 9_170);
+        let hidden = on_phone("f", t + 12_000, t + 12_100);
+        let rows = [
+            row(t, 0, lead),
+            row(t + 1_000, 290, lead),
+            row(t + 5_000, 190, home),
+            row(t + 9_000, 0, lead),
+            row(t + 9_040, 120, lead),
+            row(t + 12_000, 95, ""),
+        ];
+        let files = [&unanswered, &business, &personal, &tried, &redial, &hidden];
+        let is_home = |n: &str| n == home;
+        let now = t + 86_400;
+        let gone = expendable_recordings(&files, &rows, is_home, now);
+        assert_eq!(gone, vec![unanswered.path.clone(), personal.path.clone()]);
+        // The personal list cannot be read (or another computer may judge differently): only the unanswered try goes.
+        assert_eq!(expendable_recordings(&files, &rows, |_| false, now), vec![unanswered.path.clone()]);
+        // A hidden number is never taken for a personal one.
+        assert!(expendable_recordings(&[&hidden], &rows, |_| true, now).is_empty());
+        // No row at all: the call log no longer has the call, or never had it.
+        assert!(expendable_recordings(&[&unanswered], &[], is_home, now).is_empty());
+        // Over four days old: the call log may have lost the recording's own call by then.
+        assert!(call_log_places(&unanswered, t + 35 + EXPENDABLE_MAX_SECS));
+        assert!(expendable_recordings(&files, &rows, is_home, t + 12_101 + EXPENDABLE_MAX_SECS).is_empty());
+    }
+
+    /// Gate review 3: an answered call a few minutes before or after an unanswered try kept the try's recording for
+    /// good. Only a call that overlaps the recording's own time has a say: its audio may be in the file.
+    #[test]
+    fn a_call_next_to_an_unanswered_try_does_not_keep_it() {
+        let t = 1_764_000_000;
+        let lead = "05321234567";
+        let other = "05330001122";
+        // Answered at 11:33:52 for 17 s; the try at 11:41 is recorded for 30 s.
+        let before = row(t, 17, other);
+        let try_at = t + 428;
+        let tried = on_phone("a", try_at + 1, try_at + 32);
+        let after = row(try_at + 32 + RING_ALLOWANCE_SECS, 60, other);
+        let rows = [before, row(try_at, 0, lead), after];
+        assert_eq!(expendable_recordings(&[&tried], &rows, |_| false, t + 86_400), vec![tried.path.clone()]);
+        // A call that began while the try was still being written (call waiting) keeps it.
+        let waiting = row(try_at + 20, 40, other);
+        assert!(expendable_recordings(&[&tried], &[row(try_at, 0, lead), waiting], |_| false, t + 86_400).is_empty());
+        // So does an answered call that ended, with its ring and merge time, just as the try began.
+        let ending = row(try_at - RING_ALLOWANCE_SECS - 30 - MERGE_SLACK_SECS + 1, 30, other);
+        assert!(expendable_recordings(&[&tried], &[ending, row(try_at, 0, lead)], |_| false, t + 86_400).is_empty());
+    }
+
+    /// A recording named in another time zone (the phone travelled, or its zone changed) lies an hour off its call. An
+    /// unanswered try an hour earlier does not take it: the recording's last change, which no time zone moves, does
+    /// not fit that try.
+    #[test]
+    fn a_name_read_in_another_time_zone_fits_no_call() {
+        let t = 1_764_000_000;
+        let shifted = on_phone("g", t - 3_600 + 1, t + 610);
+        let try_an_hour_before = row(t - 3_600, 0, "05321234567");
+        assert!(!fits_recording(&shifted, t - 3_600 + 1, &try_an_hour_before));
+        let now = t + 86_400;
+        let one = std::slice::from_ref(&try_an_hour_before);
+        assert!(expendable_recordings(&[&shifted], one, |_| false, now).is_empty());
+        // The real call is answered: it does not let the recording go either.
+        let real = row(t, 600, "05321234567");
+        assert!(expendable_recordings(&[&shifted], &[try_an_hour_before, real], |_| false, now).is_empty());
+    }
+
+    /// The cleanup looks only at the recorder's recordings that are over a day old, named by no folder and kept for no
+    /// archived call without audio.
+    #[test]
+    fn the_cleanup_looks_at_old_recordings_no_folder_holds() {
+        let day = archive::NO_RECORDING_AFTER.num_seconds();
+        let now = 10 * day;
+        let old = on_phone("251120_100000", now - 2 * day, now - 2 * day + 30);
+        let fresh = on_phone("251129_100000", now - 600, now - 500);
+        let archived = on_phone("251120_110000", now - 2 * day + 3_600, now - 2 * day + 3_900);
+        let waiting = on_phone("251121_090000", now - day - 7_200, now - day - 7_000);
+        let other = file("/sdcard/Recordings/Muhatap/other.wav", 0);
+        let unnamed_time = file("/sdcard/Recordings/Muhatap/call_x.wav", 0);
+        let files = vec![old.clone(), fresh, archived.clone(), waiting.clone(), other, unnamed_time];
+        let named: HashSet<String> = [archived.path.clone()].into();
+        let pending = [outgoing(waiting.started.unwrap(), Some(waiting.mtime))];
+        let paths = |c: Vec<&RemoteFile>| c.into_iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(cleanup_candidates(&files, &named, &pending, now)), vec![old.path.clone()]);
+        assert_eq!(paths(cleanup_candidates(&files, &named, &[], now)), vec![old.path, waiting.path]);
+    }
+
+    /// 27.11.2026: two calls had been closed by hand as having no recording while their recordings were on the
+    /// phone; 0.2.0-beta.1 took those recordings for no one's and deleted the only copies. Now the closed call keeps
+    /// the recording that fits it, and even without that the call log shows an answered call, which keeps it.
+    #[test]
+    fn a_call_closed_without_audio_keeps_the_recording_that_fits_it() {
+        let now = Local.with_ymd_and_hms(2026, 11, 27, 13, 46, 0).unwrap();
+        let start = (now - chrono::Duration::days(1) - chrono::Duration::minutes(35)).timestamp();
+        let mut meta =
+            CallMeta::new("+905550000001", "Ayşe Örnek", Direction::Outgoing, Local.timestamp_opt(start, 0).unwrap());
+        meta.duration_sec = Some(400);
+        meta.state = ArchiveState::NoRecording;
+        let real = on_phone("261126_131118", start + 2, start + 402);
+        let files = vec![real.clone()];
+        let none = HashSet::new();
+        let now = now.timestamp();
+        assert!(keeps_its_recording(&meta.state, false));
+        assert!(cleanup_candidates(&files, &none, &[CallWindow::of(&meta)], now).is_empty());
+        let candidates = cleanup_candidates(&files, &none, &[], now);
+        assert_eq!(candidates, vec![&real]);
+        let rows = [row(start, 395, "05550000001")];
+        assert!(expendable_recordings(&candidates, &rows, |_| false, now).is_empty());
+    }
+
+    #[test]
+    fn only_a_done_call_or_one_with_audio_lets_its_recording_go() {
+        for state in [ArchiveState::Pending, ArchiveState::NoRecording, ArchiveState::Failed("pull failed".into())] {
+            assert!(keeps_its_recording(&state, false), "{state:?}");
+            assert!(!keeps_its_recording(&state, true), "{state:?}");
+        }
+        // Done without audio: only the live text was kept, the call was never to be transcribed after it.
+        assert!(!keeps_its_recording(&ArchiveState::Done, false));
+        assert!(!keeps_its_recording(&ArchiveState::Done, true));
+    }
+
+    #[test]
+    fn the_cleanup_lists_folders_back_to_the_oldest_recording_on_the_phone() {
+        let now = Local.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap();
+        let usual = now - chrono::Duration::days(PHONE_CLEANUP_DAYS);
+        assert_eq!(cleanup_since(&[], now), usual);
+        let recent = on_phone("261126_100000", now.timestamp() - 86_400, now.timestamp() - 86_000);
+        assert_eq!(cleanup_since(std::slice::from_ref(&recent), now), usual);
+        let old_start = (now - chrono::Duration::days(90)).timestamp();
+        let old = on_phone("260829_120000", old_start, old_start + 300);
+        assert_eq!(cleanup_since(&[recent.clone(), old], now).timestamp(), old_start - 86_400);
+        // A file the recorder did not write does not move the listing back.
+        let other = file("/sdcard/Recordings/Muhatap/other.wav", 0);
+        assert_eq!(cleanup_since(&[recent, other], now), usual);
+    }
+
+    /// A swept call's folder carried the phone's clock (40 s ahead here): the attaching match misses its recording,
+    /// the keeping match does not. A recording another folder names stays that folder's.
+    #[test]
+    fn a_call_keeps_a_recording_its_folder_times_miss() {
+        let dialled = 1_764_000_000;
+        let call =
+            CallWindow { started: dialled + 40, answered: None, ended: None, duration: Some(120), incoming: false };
+        let rec = on_phone("261124_160000", dialled, dialled + 125);
+        let far = on_phone("261124_161000", dialled + 1_000, dialled + 1_100);
+        let files = vec![rec.clone(), far];
+        let none = HashSet::new();
+        assert_eq!(pick_recording(files.clone(), call, &none), None);
+        assert_eq!(kept_for(&files, call, &none), vec![&rec]);
+        let taken: HashSet<String> = [rec.path.clone()].into();
+        assert!(kept_for(&files, call, &taken).is_empty());
+    }
+
+    /// A ten-minute call whose times are four minutes off its recording's, either way, still keeps it; by the name or
+    /// by the last change when the name was read in another time zone.
+    #[test]
+    fn a_phone_clock_minutes_off_does_not_lose_a_recording() {
+        let none = HashSet::new();
+        let t = 1_764_000_000;
+        let call = CallWindow { started: t, answered: None, ended: None, duration: Some(600), incoming: false };
+        let before = on_phone("before", t - 240, t + 360);
+        let after = on_phone("after", t + 840, t + 1_440);
+        let zone = on_phone("zone", t + 3_600, t + 605);
+        for rec in [before, after, zone] {
+            assert_eq!(pick_recording(vec![rec.clone()], call, &none), None, "{}", rec.path);
+            assert_eq!(kept_for(std::slice::from_ref(&rec), call, &none), vec![&rec], "{}", rec.path);
+        }
+        let far = on_phone("far", t + 1_500, t + 1_600);
+        assert!(kept_for(std::slice::from_ref(&far), call, &none).is_empty());
+    }
+
+    /// The cleanup's reading of real folders: which calls keep the recordings that fit them, which are reported, which
+    /// archived copies go. A folder whose `call.json` cannot be read keeps what began near its time; an old folder
+    /// near no recording on the phone is not read. Of what is left only the stray recording is looked at, and it
+    /// goes only when the call log shows it unanswered.
+    #[test]
+    fn the_cleanup_reads_which_calls_keep_their_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let now = Local::now();
+        let at = |mins: i64| now - chrono::Duration::days(2) + chrono::Duration::minutes(mins);
+        let folder_with = |start: DateTime<Local>, n: u32, state: ArchiveState, audio: bool, remote: Option<&str>| {
+            let number = format!("+90555000000{n}");
+            let folder = CallFolder::locate(data, start, &number);
+            folder.ensure_dir().unwrap();
+            folder.create(&CallMeta::new(&number, "Ayşe Örnek", Direction::Outgoing, start)).unwrap();
+            folder
+                .update_meta(|m| {
+                    m.state = state.clone();
+                    m.phone_recording = remote.map(str::to_string);
+                })
+                .unwrap();
+            if audio {
+                std::fs::write(folder.audio(), b"RIFF").unwrap();
+            }
+            folder
+        };
+        let no_recording = folder_with(at(0), 1, ArchiveState::NoRecording, false, None);
+        let failed = folder_with(at(10), 2, ArchiveState::Failed("pull failed".into()), false, None);
+        folder_with(at(20), 3, ArchiveState::Pending, false, None);
+        // Live text only: never to be transcribed after the call.
+        folder_with(at(30), 4, ArchiveState::Done, false, None);
+        let archived_rec = "/sdcard/Recordings/Muhatap/call_x.wav";
+        let archived = folder_with(at(40), 5, ArchiveState::Done, true, Some(archived_rec));
+        let broken = CallFolder::locate(data, at(50), "+905550000006");
+        broken.ensure_dir().unwrap();
+        // A hand edit saved with a byte-order mark.
+        std::fs::write(broken.path().join("call.json"), "\u{feff}{\"state\":\"no-recording\"}").unwrap();
+        let old = now - chrono::Duration::days(90);
+        let old_kept = folder_with(old, 7, ArchiveState::NoRecording, false, None);
+        folder_with(now - chrono::Duration::days(70), 8, ArchiveState::NoRecording, false, None);
+        let s = |t: DateTime<Local>| t.timestamp();
+        let old_rec = on_phone("old", s(old) + 3, s(old) + 200);
+        let near_broken = on_phone("broken", s(at(50)) + 30, s(at(50)) + 300);
+        let stray = on_phone("stray", s(at(-200)), s(at(-200)) + 30);
+        let files = vec![named(archived_rec, s(at(40)), s(at(41))), old_rec, near_broken, stray.clone()];
+
+        let folders = archive::list_folders_strict(data, cleanup_since(&files, now)).unwrap();
+        assert_eq!(folders.len(), 8);
+        let claims = phone_claims(&folders, &files, now);
+        assert_eq!(claims.named, HashSet::from([archived_rec.to_string()]));
+        assert_eq!(claims.archived.len(), 1);
+        assert_eq!((&claims.archived[0].0, claims.archived[0].1.as_str()), (&archived, archived_rec));
+        let starts: Vec<i64> = claims.keep.iter().map(|w| w.started).collect();
+        assert_eq!(starts, vec![s(old), s(at(0)), s(at(10)), s(at(20)), s(at(50))]);
+        let reported: Vec<&Path> = claims.report.iter().map(|r| r.1.as_path()).collect();
+        assert_eq!(reported, vec![old_kept.path(), no_recording.path(), failed.path(), broken.path()]);
+        assert!(claims.report[3].2.starts_with("call.json cannot be read"), "{}", claims.report[3].2);
+        assert!(claims.report[3].2.ends_with(", no audio"), "{}", claims.report[3].2);
+        assert!(claims.report[1].2.ends_with(", no audio"), "{}", claims.report[1].2);
+        let candidates = cleanup_candidates(&files, &claims.named, &claims.keep, s(now));
+        assert_eq!(candidates, vec![&stray]);
+        let tried = [row(s(at(-200)), 0, "05550000009")];
+        assert_eq!(expendable_recordings(&candidates, &tried, |_| false, s(now)), vec![stray.path.clone()]);
+        let talked = [row(s(at(-200)), 25, "05550000009")];
+        assert!(expendable_recordings(&candidates, &talked, |_| false, s(now)).is_empty());
+    }
+
+    /// A call looked up while the personal list cannot be read gets no folder; the sweep archives it once the list
+    /// reads again. Until a sweep after the call has completed, the session counts as not swept: a sweep that ran
+    /// during the call (its call-log entry not written yet) does not count.
+    #[test]
+    fn a_call_left_unjudged_is_swept_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let sh = quiet_core(dir.path());
+        {
+            let mut cfg = sh.config.write().unwrap();
+            cfg.transcription.enabled = true;
+            cfg.transcription.after_call = true;
+        }
+        sh.swept.store(true, Ordering::SeqCst);
+        let list = sh.data_dir().join("personal.csv");
+        std::fs::write(&list, "kim\nAyşe Örnek\n").unwrap();
+        let later = SystemTime::now() + Duration::from_secs(5);
+        std::fs::File::options().write(true).open(&list).unwrap().set_modified(later).unwrap();
+        assert!(sh.lookup("+905550000001").personal_unknown);
+        assert!(!sh.swept.load(Ordering::SeqCst));
+        assert!(lock(&sh.sweep_held).is_some());
+
+        // No adb at that path; with after-call transcription off the sweep has nothing to do and completes.
+        *lock(&sh.device) = Some(Device::new(Adb::new(dir.path().join("no-adb.exe")), "test".into()));
+        sh.config.write().unwrap().transcription.after_call = false;
+        let run_worker = || {
+            lock(&sh.state).pending_calls = 1;
+            lock(&sh.pending_retry).0 = Instant::now();
+            sh.retry_pending_when_due();
+            for _ in 0..1500 {
+                if !sh.archive_worker.load(Ordering::SeqCst) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for the archive worker");
+        };
+        // Two sweeps during the call: the first does not count, the second does.
+        run_worker();
+        assert!(!sh.swept.load(Ordering::SeqCst));
+        run_worker();
+        assert!(sh.swept.load(Ordering::SeqCst));
+        // The call ends: the sweeps that ran during it may have missed it.
+        sh.phone_event(PhoneEvent::Idle);
+        assert!(!sh.unjudged_call.load(Ordering::SeqCst));
+        assert!(!sh.swept.load(Ordering::SeqCst));
+        assert!(lock(&sh.sweep_held).is_some());
+        run_worker();
+        assert!(!sh.swept.load(Ordering::SeqCst));
+        run_worker();
+        assert!(sh.swept.load(Ordering::SeqCst));
+        assert_eq!(*lock(&sh.sweep_held), None);
+    }
+
+    /// Phone note 1, and the 7-day sweep reach: a laptop slept over a long weekend (or a holiday) with the recorder
+    /// running. The recordings of the answered calls stay on the phone however old they are, swept or not; only the
+    /// unanswered tries of the last four days go, as an older one may have lost its own row in the call log.
+    #[test]
+    fn a_recording_no_call_takes_stays_whatever_its_age() {
         let day = archive::NO_RECORDING_AFTER.num_seconds();
         let now = 30 * day;
         let weekend = on_phone("251122_100000", now - 2 * day, now - 2 * day + 300);
-        let old_start = now - archive::SWEEP_MAX_DAYS * day - 60;
-        let old = on_phone("251115_100000", old_start, old_start + 30);
-        let files = vec![weekend.clone(), old.clone()];
-        let none = HashSet::new();
-        // No sweep completed in this session.
-        assert_eq!(unclaimed_recordings(&files, &none, &[], None, now), vec![old.path.clone()]);
-        // A sweep completed, and the newest archived call is from before the weekend: the weekend is in its reach.
-        let floor = Some(now - 3 * day);
-        assert_eq!(unclaimed_recordings(&files, &none, &[], floor, now), vec![old.path.clone()]);
-        // A recording begun a moment before the floor may still belong to a call the sweep reads.
-        let edge = on_phone("251121_100000", now - 3 * day - 2, now - 3 * day + 60);
-        assert!(unclaimed_recordings(&[edge], &none, &[], floor, now).is_empty());
-        // A call archived after the weekend moved the floor past it: no sweep reads that far back any more.
-        let floor = Some(now - day - archive::SAME_CALL_SECS - 60);
-        assert_eq!(unclaimed_recordings(&files, &none, &[], floor, now), vec![weekend.path, old.path]);
+        let weekend_try = on_phone("251122_120000", now - 2 * day + 7_200, now - 2 * day + 7_240);
+        let holiday = on_phone("251115_100000", now - 10 * day, now - 10 * day + 300);
+        let try_ = on_phone("251115_120000", now - 10 * day + 7_200, now - 10 * day + 7_240);
+        let files = vec![weekend.clone(), weekend_try.clone(), holiday.clone(), try_.clone()];
+        let candidates = cleanup_candidates(&files, &HashSet::new(), &[], now);
+        assert_eq!(candidates.len(), 4);
+        let rows = [
+            row(now - 2 * day, 290, "05321234567"),
+            row(now - 2 * day + 7_200, 0, "05321234567"),
+            row(now - 10 * day, 295, "05321234567"),
+            row(now - 10 * day + 7_200, 0, "05321234567"),
+        ];
+        assert_eq!(expendable_recordings(&candidates, &rows, |_| false, now), vec![weekend_try.path]);
     }
 
     /// Phone note 4: only a call joined midway skips its recording's backlog; a live text that starts late on a call

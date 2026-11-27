@@ -133,11 +133,19 @@ after the pulled copy has the same size as the settled file on the phone and has
 
 The phone's copy of an archived call's recording is deleted only after the job's last personal check, once the call
 is done. When the number turns out to be personal, the archived `call.wav` is deleted only while the phone still has
-its copy; once the phone's copy is gone, the archive keeps the only one. A recording that no archived call takes (an
-unanswered call, a personal number, a call the rule does not transcribe) is removed from the phone's
-`/sdcard/Recordings/Muhatap` a day after the call, and only once no sweep can queue that call any more: it began more
-than 7 days ago or, after a sweep has completed since the phone connected, over 2.5 minutes before the newest
-archived call. That folder has a `.nomedia` file so the gallery does not list them. The recorder runs only while a
+its copy; once the phone's copy is gone, the archive keeps the only one. A recording that no archived call takes is
+removed from the phone's `/sdcard/Recordings/Muhatap` only when the phone's call log proves it expendable: one to
+four days after the call, the call-log row that fits both its name and its file time is an unanswered try or a
+personal number, and so is every other row whose call overlaps the recording's time. Personal numbers count only
+while the personal list can be read and no other computer has touched its marker on the phone in the last two weeks
+(`/data/local/tmp/muhatap_host_<host>` stays after that computer quits, as it may still need a recording). After four
+days the call log is not trusted: the phone keeps only so many rows per SIM card, so a recording's own row may be gone
+while an unanswered try on the other SIM next to it stays. A recording that may belong to an archived call without
+audio, and every recording the call log does not place, stays on the phone and is named in the log. Nothing is
+deleted while the archive cannot be read, and no recording that no archived call takes while the call log cannot be
+read. Not being claimed is never a reason to delete: that rule of 0.2.0-beta.1 deleted the recordings of two real
+calls whose folders had been closed by hand as having no recording. That folder has a `.nomedia` file so the gallery does
+not list them. The recorder runs only while a
 computer transcribes calls. Quitting Muhatap or turning the phone off in the settings, on any computer, stops the
 recorder and the call tracker at once, even while another computer's watcher is listed (a computer that went to sleep
 leaves one behind for hours). Another connected computer that records starts them again at its next idle check, after

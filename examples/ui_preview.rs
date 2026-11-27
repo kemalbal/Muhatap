@@ -11,7 +11,8 @@
 //! - contact list: `list` (Bugün with every section and the contacted-today fold), `list-all` (nothing due, so
 //!   the list opens on Tümü), `list-open` (a due contact open with its timeline and form, and a notice),
 //!   `list-detail` (the same without the notice), `list-done` (everyone due was contacted), `list-empty` (the
-//!   welcome panel), `list-phoneless` (no phone: copy and "Aradım"), `list-nodate`.
+//!   welcome panel), `list-phoneless` (no phone: copy and "Aradım"), `list-nodate`,
+//!   `list-whatsapp-id` (a contact WhatsApp knows only by an ID: the WhatsApp button alone).
 //! - `import`: the "Listeyi içe aktar" dialog with an invented list already chosen (a click cannot be simulated);
 //!   `import-start`: the same dialog before a file is chosen.
 
@@ -185,6 +186,7 @@ fn list_row(name: &str, phone: &str, status: &str, step: &str, date: &str) -> Li
         shown: vec![["3+1", "2+1", "Dükkân", "4+1", "1+1"][name.len() % 5].to_string()],
         followup: Default::default(),
         has_number: !phone.is_empty(),
+        whatsapp_id: String::new(),
     }
 }
 
@@ -776,7 +778,8 @@ fn scene_state(scene: &str) -> AppState {
             card.transcript_status = "Döküm kaydedildi".into();
             st.cards = vec![card];
         }
-        "list" | "list-all" | "list-done" | "list-open" | "list-detail" | "list-phoneless" | "list-nodate" => {
+        "list" | "list-all" | "list-done" | "list-open" | "list-detail" | "list-phoneless" | "list-nodate"
+        | "list-whatsapp-id" => {
             let mut list = fake_list();
             let now = Local::now().naive_local();
             if scene == "list-all" {
@@ -808,6 +811,13 @@ fn scene_state(scene: &str) -> AppState {
             }
             if scene == "list-nodate" {
                 list.has_date = false;
+            }
+            if scene == "list-whatsapp-id" {
+                // Selin wrote from an ad: WhatsApp gave an ID instead of her number.
+                let r = &mut list.rows[0];
+                r.summary.phone.clear();
+                r.has_number = false;
+                r.whatsapp_id = "100000000000001@lid".into();
             }
             st.list = Arc::new(list);
             st.contacts_count = st.list.rows.len();

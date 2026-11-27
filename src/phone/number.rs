@@ -101,15 +101,17 @@ pub fn display(s: &str, default_cc: &str) -> String {
 /// A cell often holds several numbers ("0532 123 45 67 / 0533 111 22 33", "… veya …", one per line), and each
 /// becomes its own number; the first one is the one dialled. The text is cut at `/ , ; |`, line breaks, a dash
 /// with spaces around it, and the words "veya" / "or". Numbers still run together after that
-/// ("05321234567 05331112233") are cut at Turkish national lengths (see [`split_run`]).
+/// ("05321234567 05331112233") are cut at Turkish national lengths (see [`split_run`]). A WhatsApp ID
+/// ([`whatsapp_ids`]) is not a number: its digits would dial a stranger.
 pub fn find_numbers(text: &str) -> Vec<String> {
     static NUMBER: OnceLock<Regex> = OnceLock::new();
     static SEPARATOR: OnceLock<Regex> = OnceLock::new();
     let number = NUMBER.get_or_init(|| Regex::new(r"\+?\d(?:[\d ().-]*\d)?").expect("valid number regex"));
     let separator = SEPARATOR
         .get_or_init(|| Regex::new(r"(?i)(?:[/,;|\r\n]+|\s+[–—-]\s+|\b(?:veya|or)\b)").expect("valid separator regex"));
+    let text = whatsapp_id_pattern().replace_all(text, "/");
     separator
-        .split(text)
+        .split(&text)
         .flat_map(|part| number.find_iter(part))
         .flat_map(|m| {
             let m = m.as_str().trim();
@@ -117,6 +119,18 @@ pub fn find_numbers(text: &str) -> Vec<String> {
         })
         .filter(|m| (MIN_DIGITS..=MAX_DIGITS + 2).contains(&digits(m).len()))
         .collect()
+}
+
+fn whatsapp_id_pattern() -> &'static Regex {
+    static ID: OnceLock<Regex> = OnceLock::new();
+    ID.get_or_init(|| Regex::new(r"(?i)\b\d{6,24}@lid\b").expect("valid WhatsApp id regex"))
+}
+
+/// WhatsApp IDs in free text (`100000000000001@lid`), in order. WhatsApp gives such an ID instead of the number in a
+/// chat whose number it hides (one that began from an ad, or with someone who hides their number); the chat can be
+/// written to through it, but it is not a phone number and no link opens that chat.
+pub fn whatsapp_ids(text: &str) -> Vec<String> {
+    whatsapp_id_pattern().find_iter(text).map(|m| m.as_str().to_ascii_lowercase()).collect()
 }
 
 /// Digits of one Turkish number written the way `start` begins: `+90…`/`90…` 12, `0090…` 14, `0…` 11, else 10.
@@ -210,6 +224,19 @@ fn split_digits(run: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A WhatsApp ID (`…@lid`) is not a phone number, however many digits it has.
+    #[test]
+    fn a_whatsapp_id_is_no_number() {
+        assert!(find_numbers("WhatsApp 100000000000001@lid").is_empty());
+        assert_eq!(find_numbers("100000000000001@lid / 0532 111 22 33"), vec!["0532 111 22 33".to_string()]);
+        assert_eq!(
+            whatsapp_ids("WhatsApp 100000000000001@LID, 12345678@lid"),
+            vec!["100000000000001@lid".to_string(), "12345678@lid".to_string()]
+        );
+        assert!(whatsapp_ids("0532 111 22 33").is_empty());
+        assert!(whatsapp_ids("mail@lidya.com").is_empty());
+    }
 
     #[test]
     fn key_spellings_agree() {

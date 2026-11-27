@@ -260,7 +260,8 @@ pub struct ContactFacts<'a> {
     pub next_date: Option<NaiveDate>,
     pub next_step: &'a str,
     pub opted_out: bool,
-    /// A contact without a number is never due today (it cannot be called); its section is still computed.
+    /// A contact without a number (or a WhatsApp ID) is never due today: it cannot be reached. Its section is still
+    /// computed.
     pub has_number: bool,
     /// Oldest first. Equal timestamps keep their source order.
     pub events: &'a [ContactEvent],

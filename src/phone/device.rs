@@ -58,6 +58,17 @@ const TRACKER_LOG: &str = "/data/local/tmp/muhatap_calls.log";
 /// keeps on the phone, so that another computer with transcription off leaves the shared recorder running for it
 /// ([`helpers_to_replace`]). Written and removed by [`Device::ensure_helpers`], removed by [`Device::stop_helpers`].
 const RECORDING_MARKER_PREFIX: &str = "/data/local/tmp/muhatap_rec_";
+/// Followed by a host tag, the file a computer that transcribes calls touches with its recording marker at every check
+/// ([`Device::ensure_helpers`]) and leaves on the phone when it quits: it may still need a recording after that (a call
+/// waiting for its audio, or one its sweep will find). Another computer's phone cleanup reads it
+/// ([`Device::other_recording_hosts`]).
+const HOST_MARKER_PREFIX: &str = "/data/local/tmp/muhatap_host_";
+/// Another computer's marker counts this long after it was last touched: twice as long as any computer's sweep reaches
+/// back. A computer retired, renamed or switched off without quitting Muhatap is then no longer waited for.
+pub const OTHER_HOST_FRESH_SECS: i64 = 14 * 86_400;
+/// The last line of the marker listing ([`Device::other_recording_hosts`]): without it the phone did not run the
+/// listing (the connection's own error text comes back as output).
+const MARKERS_LISTED: &str = "muhatap_markers_listed";
 /// Makes galleries and the media index skip the recordings (`/sdcard/Recordings` is a standard audio collection, so
 /// other apps could otherwise read every call).
 const NOMEDIA: &str = "/sdcard/Recordings/Muhatap/.nomedia";
@@ -85,6 +96,9 @@ const CALL_LOG_SLACK_SECS: i64 = 60;
 /// one in the slack is taken only at the last look: it may be an earlier call to the same number (a redial a few
 /// seconds after an unanswered call) while this call's entry is not written yet.
 const CALL_LOG_CLOSE_SECS: i64 = 10;
+/// [`Device::call_log_since`] cannot know the phone's clock before its query: it reads this much further back and
+/// drops what began before `since` once the rows are on the computer's clock.
+const CALL_LOG_SKEW_MARGIN_SECS: i64 = 86_400;
 const CONTACTS_TIMEOUT: Duration = Duration::from_secs(120);
 const WATCHER_NAME_PREFIX: &str = "muhatap_watcher_";
 const MAX_HOST_TAG_LEN: usize = 12;
@@ -192,6 +206,11 @@ impl Device {
         format!("{RECORDING_MARKER_PREFIX}{}", self.host_tag)
     }
 
+    /// The file that says this computer transcribes from this phone, also after it quits ([`HOST_MARKER_PREFIX`]).
+    fn host_marker(&self) -> String {
+        format!("{HOST_MARKER_PREFIX}{}", self.host_tag)
+    }
+
     fn shell(&self, cmd: &str) -> Result<String> {
         self.adb.shell(&self.serial, cmd)
     }
@@ -246,7 +265,7 @@ impl Device {
             log::warn!("creating {NOMEDIA}: {e:#}");
         }
         let marker = self.recording_marker();
-        let mark = if record { format!("touch {marker}") } else { format!("rm -f {marker}") };
+        let mark = if record { format!("touch {marker} {}", self.host_marker()) } else { format!("rm -f {marker}") };
         let out = self.shell(&format!("{mark}; ps -A -o PID,ARGS; ls -1d {RECORDING_MARKER_PREFIX}* 2>/dev/null"))?;
         let procs = parse_helper_processes(&out);
         let recording = parse_recording_markers(&out);
@@ -292,7 +311,8 @@ impl Device {
 
     /// Stops Muhatap's helpers on the phone: the recorder, the call tracker and this computer's watcher (of every
     /// version), and removes the call tracker's note and this computer's recording marker
-    /// ([`RECORDING_MARKER_PREFIX`]). The recordings stay. The shared recorder and tracker stop even while another
+    /// ([`RECORDING_MARKER_PREFIX`]). The recordings stay, and so does this computer's host marker
+    /// ([`HOST_MARKER_PREFIX`]). The shared recorder and tracker stop even while another
     /// computer's watcher is listed ([`helpers_to_stop`]); that computer's watcher and marker stay. Harmless when
     /// nothing runs. Each of its two phone commands may take [`STOP_TIMEOUT`], as it also runs while Muhatap quits.
     pub fn stop_helpers(&self) -> Result<()> {
@@ -444,10 +464,22 @@ impl Device {
         }))
     }
 
-    /// The call tracker's note of the call going on ([`CALL_FILE`]); `None` when the phone is idle or the tracker
+    /// The call tracker's note of the call going on ([`CALL_FILE`]), on this computer's clock (the tracker notes the
+    /// phone's, the folders and recordings are on the computer's); `None` when the phone is idle or the tracker
     /// knows nothing of the call.
     pub fn current_call(&self) -> Result<Option<CurrentCall>> {
-        Ok(parse_current_call(&self.shell(&format!("cat {CALL_FILE} 2>/dev/null"))?))
+        let pc_now = now_secs();
+        let output = self.shell(&format!("cat {CALL_FILE} 2>/dev/null; echo; echo \"now $(date +%s)\""))?;
+        Ok(current_call_on_pc_clock(&output, pc_now))
+    }
+
+    /// The other computers that transcribe calls from this phone, by their markers ([`RECORDING_MARKER_PREFIX`],
+    /// [`HOST_MARKER_PREFIX`]) and when they were last touched. An error when the phone did not list them.
+    pub fn other_recording_hosts(&self) -> Result<OtherHosts> {
+        let out = self.shell(&format!(
+            "echo \"now $(date +%s)\"; for f in {RECORDING_MARKER_PREFIX}* {HOST_MARKER_PREFIX}*; do              [ -e \"$f\" ] && echo \"marker $(stat -c %Y \"$f\") $f\"; done; echo {MARKERS_LISTED}"
+        ))?;
+        parse_other_hosts(&out, &self.host_tag)
     }
 
     /// Duration in seconds of the call-log entry for `number` that started at or after `since - 60 s`
@@ -484,14 +516,20 @@ impl Device {
         Ok(None)
     }
 
-    /// Every call-log row that started at or after `since`, newest first (one query, no retries).
+    /// Every call-log row that started at or after `since`, newest first (one query, no retries), on this computer's
+    /// clock: the call log keeps the phone's, while the recordings' names and the folders of live calls are on the
+    /// computer's, so a swept call's folder is matched to its recording even when the clocks differ.
     pub fn call_log_since(&self, since: DateTime<Local>) -> Result<Vec<CallLogRow>> {
         let since_ms = since.timestamp_millis();
+        let query_ms = since_ms - CALL_LOG_SKEW_MARGIN_SECS * 1000;
         let cmd = format!(
-            "content query --uri content://call_log/calls --projection number:date:duration:type \
-             --where \"date>={since_ms}\" --sort \"date DESC\""
+            "echo \"now $(date +%s)\"; \
+             content query --uri content://call_log/calls --projection number:date:duration:type \
+             --where \"date>={query_ms}\" --sort \"date DESC\""
         );
-        Ok(parse_call_log(&self.shell(&cmd)?))
+        let pc_now = now_secs();
+        let output = self.shell(&cmd)?;
+        Ok(call_log_on_pc_clock(&output, pc_now, since_ms))
     }
 
     /// All phone-book entries as (display name, number).
@@ -656,6 +694,57 @@ fn watcher_host(name: &str) -> Option<&str> {
     Some(rest.split_once('_').map_or(rest, |(host, _)| host))
 }
 
+/// The other computers that transcribe from a phone ([`Device::other_recording_hosts`]), by host tag.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct OtherHosts {
+    /// A marker touched within [`OTHER_HOST_FRESH_SECS`] (or at a time the phone did not tell): such a computer may
+    /// still need a recording, and it may judge a call by a personal list this one does not have.
+    pub recent: Vec<String>,
+    /// Every marker older than that.
+    pub stale: Vec<String>,
+}
+
+/// [`OtherHosts`] from the marker listing: a `now <phone time>` line, a `marker <last change> <path>` line for each
+/// marker and [`MARKERS_LISTED`] last. A host counts by its newest marker, and a marker whose time cannot be read
+/// counts as touched now.
+fn parse_other_hosts(output: &str, own: &str) -> Result<OtherHosts> {
+    if !output.lines().any(|line| line.trim() == MARKERS_LISTED) {
+        bail!("the phone did not list the markers: {}", output.trim());
+    }
+    let now = output.lines().find_map(|line| line.trim().strip_prefix("now ")?.trim().parse::<i64>().ok());
+    let mut newest: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for line in output.lines() {
+        let Some((time, path)) = line.trim().strip_prefix("marker ").and_then(|rest| rest.split_once(' ')) else {
+            continue;
+        };
+        let path = path.trim();
+        let Some(host) = path.strip_prefix(RECORDING_MARKER_PREFIX).or_else(|| path.strip_prefix(HOST_MARKER_PREFIX))
+        else {
+            continue;
+        };
+        if !is_host_tag(host) || host == own {
+            continue;
+        }
+        let touched = time.trim().parse::<i64>().ok().or(now).unwrap_or(i64::MAX);
+        let entry = newest.entry(host.to_string()).or_insert(touched);
+        *entry = (*entry).max(touched);
+    }
+    let mut hosts = OtherHosts::default();
+    for (host, touched) in newest {
+        if now.is_none_or(|now| now.saturating_sub(touched) <= OTHER_HOST_FRESH_SECS) {
+            hosts.recent.push(host);
+        } else {
+            hosts.stale.push(host);
+        }
+    }
+    Ok(hosts)
+}
+
+/// A host tag as [`sanitize_host_tag`] makes it: lower-case letters and digits.
+fn is_host_tag(tag: &str) -> bool {
+    !tag.is_empty() && tag.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
 /// Host tags of the computers that record, from the `ls -1d <RECORDING_MARKER_PREFIX>*` lines of a shell output.
 /// Only a whole line counts: the process listing in the same output can show another computer's command that names
 /// a marker it is removing (`<pid> sh -c rm -f /data/local/tmp/muhatap_rec_…`).
@@ -663,7 +752,7 @@ fn parse_recording_markers(output: &str) -> Vec<String> {
     output
         .lines()
         .filter_map(|line| line.trim().strip_prefix(RECORDING_MARKER_PREFIX))
-        .filter(|host| !host.is_empty() && host.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()))
+        .filter(|host| is_host_tag(host))
         .map(str::to_string)
         .collect()
 }
@@ -877,6 +966,17 @@ fn bytes_to_samples(bytes: &[u8]) -> Vec<i16> {
 }
 
 /// The call tracker's line `<in|out> <start_ms> <answered_ms> <number>` (answered 0 = not answered or unknown).
+/// [`parse_current_call`] of the tracker's note followed by the phone's `now` line, its times moved onto the
+/// computer's clock (`pc_now` read just before; without the line they stay as they are).
+fn current_call_on_pc_clock(output: &str, pc_now: i64) -> Option<CurrentCall> {
+    let skew = chrono::Duration::seconds(phone_skew(output, pc_now).unwrap_or(0));
+    parse_current_call(output).map(|c| CurrentCall {
+        started: c.started - skew,
+        answered: c.answered.map(|t| t - skew),
+        ..c
+    })
+}
+
 fn parse_current_call(output: &str) -> Option<CurrentCall> {
     let line = output.lines().map(str::trim).find(|l| !l.is_empty())?;
     let mut parts = line.splitn(4, ' ');
@@ -925,6 +1025,18 @@ pub struct CallLogRow {
 static CALL_LOG_ROW: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"number=([^,]*), date=(\d+), duration=(\d+)(?:, type=(\d+))?").expect("call-log row pattern is valid")
 });
+
+/// [`parse_call_log`] of an output that begins with the phone's `now` line, its times moved onto the computer's
+/// clock (`pc_now` read just before the query; without the line they stay as they are), and only the rows that
+/// began at or after `since_ms` (computer's clock).
+fn call_log_on_pc_clock(output: &str, pc_now: i64, since_ms: i64) -> Vec<CallLogRow> {
+    let skew_ms = phone_skew(output, pc_now).unwrap_or(0) * 1000;
+    parse_call_log(output)
+        .into_iter()
+        .map(|row| CallLogRow { date_ms: row.date_ms - skew_ms, ..row })
+        .filter(|row| row.date_ms >= since_ms)
+        .collect()
+}
 
 /// Rows of `content query --uri content://call_log/calls --projection number:date:duration:type`.
 pub(crate) fn parse_call_log(output: &str) -> Vec<CallLogRow> {
@@ -1133,6 +1245,22 @@ mod tests {
         assert!(parse_current_call("in soon 0 +905321234567").is_none());
     }
 
+    /// The tracker notes the phone's clock (40 s ahead here); the note comes back on the computer's, like the folders
+    /// and the recordings' names. An idle phone gives only the `now` line.
+    #[test]
+    fn the_trackers_note_is_read_on_the_computers_clock() {
+        let t = |ms: i64| Local.timestamp_millis_opt(ms).unwrap();
+        let pc_now = 1_764_163_900;
+        let out = format!("in 1764163853000 1764163860000 +905321234567\nnow {}\n", pc_now + 40);
+        let got = current_call_on_pc_clock(&out, pc_now).unwrap();
+        assert_eq!((got.started, got.answered), (t(1_764_163_813_000), Some(t(1_764_163_820_000))));
+        assert_eq!(got.number, "+905321234567");
+        assert!(current_call_on_pc_clock(&format!("\nnow {pc_now}\n"), pc_now).is_none());
+        // A note written without a final newline still reads: the command adds one before the `now` line.
+        let got = current_call_on_pc_clock("out 1764163813000 0 \nnow 1764163900\n", pc_now).unwrap();
+        assert_eq!((got.incoming, got.started), (false, t(1_764_163_813_000)));
+    }
+
     #[test]
     fn parses_process_ids() {
         assert_eq!(parse_pids("1234\n"), vec![1234]);
@@ -1204,6 +1332,29 @@ mod tests {
     fn reads_the_phones_clock_difference() {
         assert_eq!(phone_skew("now 1764140430\nRow: 0 number=1, date=2, duration=3\n", 1_764_140_400), Some(30));
         assert_eq!(phone_skew("Row: 0 number=1, date=2, duration=3\n", 1_764_140_400), None);
+    }
+
+    /// The sweep's rows on the computer's clock: with the phone 40 s ahead, a call dialled at 10:00:00 (computer)
+    /// is logged at 10:00:40 and comes back at 10:00:00, the time in its recording's name; the row from before
+    /// `since` read for the margin is dropped.
+    #[test]
+    fn the_sweep_reads_the_call_log_on_the_computers_clock() {
+        let pc_now = 1_764_140_400;
+        let dialled = (pc_now - 3_600) * 1000;
+        let since = (pc_now - 7_200) * 1000;
+        let output = format!(
+            "now {}\nRow: 0 number=05321234567, date={}, duration=60, type=2\n\
+             Row: 1 number=05321234567, date={}, duration=0, type=2\n",
+            pc_now + 40,
+            dialled + 40_000,
+            since - 60_000 + 40_000
+        );
+        let rows = call_log_on_pc_clock(&output, pc_now, since);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].date_ms, rows[0].duration), (dialled, 60));
+        // Without the phone's time the rows stay as they are.
+        let plain = format!("Row: 0 number=05321234567, date={dialled}, duration=60, type=2\n");
+        assert_eq!(call_log_on_pc_clock(&plain, pc_now, since)[0].date_ms, dialled);
     }
 
     #[test]
@@ -1416,6 +1567,70 @@ mod tests {
         assert_eq!(procs.iter().map(|(p, _)| *p).collect::<Vec<_>>(), vec![101, 104]);
         let failed_touch = "touch: '/data/local/tmp/muhatap_rec_pc': Read-only file system\n";
         assert!(parse_recording_markers(failed_touch).is_empty());
+    }
+
+    /// Gate review 3: another computer's marker kept for good a recording this one judged by its own personal list
+    /// once that computer quit, and an adb error read as "no other computer".
+    #[test]
+    fn the_other_computers_are_read_from_their_markers_and_their_age() {
+        let now = 1_795_782_442;
+        let fresh = now - 3_600;
+        let old = now - OTHER_HOST_FRESH_SECS - 1;
+        let out = format!(
+            "now {now}
+             marker {fresh} /data/local/tmp/muhatap_rec_desktop4f2k
+             marker {fresh} /data/local/tmp/muhatap_host_desktop4f2k
+             marker {old} /data/local/tmp/muhatap_host_laptop
+             marker {old} /data/local/tmp/muhatap_rec_retired
+             marker {old} /data/local/tmp/muhatap_host_retired
+             marker  /data/local/tmp/muhatap_host_nostat
+             marker {fresh} /data/local/tmp/muhatap_host_Bad.Name
+             marker {fresh} /data/local/tmp/muhatap_host_
+             {MARKERS_LISTED}
+"
+        );
+        let hosts = parse_other_hosts(&out, "laptopx").unwrap();
+        assert_eq!(hosts.recent, vec!["desktop4f2k".to_string(), "nostat".to_string()]);
+        assert_eq!(hosts.stale, vec!["laptop".to_string(), "retired".to_string()]);
+        // A quit computer leaves only its host marker; it still counts.
+        let quit = format!(
+            "now {now}
+marker {fresh} /data/local/tmp/muhatap_host_laptop
+{MARKERS_LISTED}
+"
+        );
+        assert_eq!(parse_other_hosts(&quit, "desktop4f2k").unwrap().recent, vec!["laptop".to_string()]);
+        // Our own markers are not another computer.
+        assert_eq!(parse_other_hosts(&quit, "laptop").unwrap(), OtherHosts::default());
+        // Without the phone's time every marker is recent.
+        let no_now = format!(
+            "marker {old} /data/local/tmp/muhatap_host_laptop
+{MARKERS_LISTED}
+"
+        );
+        assert_eq!(parse_other_hosts(&no_now, "pc").unwrap().recent, vec!["laptop".to_string()]);
+        // The connection's own error text is no listing.
+        assert!(
+            parse_other_hosts(
+                "error: closed
+",
+                "pc"
+            )
+            .is_err()
+        );
+        assert!(parse_other_hosts("", "pc").is_err());
+        assert!(
+            parse_other_hosts(
+                &format!(
+                    "now {now}
+{MARKERS_LISTED}
+"
+                ),
+                "pc"
+            )
+            .unwrap()
+                == OtherHosts::default()
+        );
     }
 
     #[test]

@@ -209,9 +209,13 @@ pub struct ListRow {
     /// Section, reason, next date and last contact by the follow-up rules, after the daily stale quota.
     #[serde(default)]
     pub followup: Followup,
-    /// The contact has at least one readable phone number (a row without one is never due).
+    /// The contact has at least one readable phone number.
     #[serde(default)]
     pub has_number: bool,
+    /// The first WhatsApp ID (`…@lid`) in the contact's phone columns: WhatsApp gave it instead of the number. The
+    /// WhatsApp button of a contact without a number then opens WhatsApp without a chat ([`Leads::whatsapp_url`]).
+    #[serde(default)]
+    pub whatsapp_id: String,
 }
 
 /// One contact as `muhatap list --json` and the control socket's `list` return it: the summary's fields plus the
@@ -225,6 +229,8 @@ pub struct ListItem {
     pub due: String,
     pub due_unreadable: bool,
     pub has_number: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub whatsapp_id: String,
     pub section: Section,
     pub due_today: bool,
     /// Picked by today's old-leads quota: due while still stale, done once worked today (`Followup::quota`).
@@ -262,6 +268,7 @@ impl ListItem {
             due: row.due.clone(),
             due_unreadable: row.due_unreadable,
             has_number: row.has_number,
+            whatsapp_id: row.whatsapp_id.clone(),
             section: f.section,
             due_today: f.due_today,
             quota: f.quota,
@@ -540,6 +547,9 @@ fn looks_like_number_part(s: &str) -> bool {
     s.chars().any(|c| c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_digit() || NUMBER_SEPARATORS.contains(c))
 }
 
+/// Opens WhatsApp (the desktop app) without a chat.
+pub const WHATSAPP_APP_URL: &str = "whatsapp://";
+
 /// `whatsapp://send?phone=<digits>[&text=<percent-encoded>]` for any spelling of a number.
 pub fn whatsapp_url(number_text: &str, default_cc: &str, text: Option<&str>) -> Result<String> {
     let e164 = number::to_e164(number_text, default_cc)
@@ -704,6 +714,17 @@ impl Leads {
         cols.flat_map(|col| number::find_numbers(c.get(col))).collect()
     }
 
+    /// WhatsApp IDs (`…@lid`) in the contact's phone columns, in order ([`number::whatsapp_ids`]).
+    fn whatsapp_ids_of(&self, c: &Contact) -> Vec<String> {
+        let cols = std::iter::once(&self.cfg.contacts.phone).chain(&self.cfg.contacts.other_phones);
+        cols.flat_map(|col| number::whatsapp_ids(c.get(col))).collect()
+    }
+
+    /// The contact has no phone number but a WhatsApp ID: it is reached on WhatsApp only.
+    pub fn whatsapp_hides_number(&self, c: &Contact) -> bool {
+        self.keys_of(c).is_empty() && !self.whatsapp_ids_of(c).is_empty()
+    }
+
     /// Distinct number keys of the contact's phone columns.
     fn keys_of(&self, c: &Contact) -> Vec<String> {
         let mut keys: Vec<String> = Vec::new();
@@ -857,7 +878,8 @@ impl Leads {
             next_date: parse_date(&summary.next_step_date),
             next_step: &summary.next_step,
             opted_out: self.opted_out(c),
-            has_number: !self.keys_of(c).is_empty(),
+            // Reached on WhatsApp only, it still comes up when it is due.
+            has_number: !self.keys_of(c).is_empty() || self.whatsapp_hides_number(c),
             events: &events,
         };
         FollowupWithKey::new(key, &facts, rules, today)
@@ -940,6 +962,7 @@ impl Leads {
                     due: date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
                     due_unreadable: !date_text.is_empty() && date.is_none(),
                     has_number: !self.keys_of(c).is_empty(),
+                    whatsapp_id: self.whatsapp_ids_of(c).into_iter().next().unwrap_or_default(),
                     followup,
                     summary,
                     search,
@@ -1644,8 +1667,14 @@ impl Leads {
     }
 
     /// WhatsApp link for a contact's first number.
+    ///
+    /// A contact WhatsApp knows only by an ID ([`Leads::whatsapp_hides_number`]) gets [`WHATSAPP_APP_URL`]: no link
+    /// opens a chat by such an ID, so WhatsApp opens without one (and without the text).
     pub fn whatsapp_url(&self, c: &Contact, text: Option<&str>) -> Result<String> {
-        whatsapp_url(&self.summary(c).phone, self.cc(), text)
+        match whatsapp_url(&self.summary(c).phone, self.cc(), text) {
+            Err(_) if self.whatsapp_hides_number(c) => Ok(WHATSAPP_APP_URL.to_string()),
+            url => url,
+        }
     }
 
     /// Answers a data request (anything but `Ping`, `Status` and `Call`).
@@ -2077,6 +2106,46 @@ mod tests {
         {
             assert_eq!(parse_date(bad), None, "{bad:?}");
         }
+    }
+
+    /// A contact who wrote from an ad (27.11.2026): WhatsApp gave only `100000000000001@lid`, no number. Its
+    /// 15 digits are no phone number; the row gets a WhatsApp button that opens WhatsApp, and it still comes up when
+    /// due.
+    #[test]
+    fn a_contact_whatsapp_knows_only_by_an_id() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("contacts.csv"),
+            "id,phone,other,name,status,next_step,next_step_date\n\
+             A1,,WhatsApp 100000000000001@lid,Deniz,new,,1.1.2026\n\
+             A2,,,Veli,new,,1.1.2026\n\
+             A3,+905321110003,WhatsApp 111222333444555@lid,Can,new,,\n",
+        )
+        .unwrap();
+        let mut cfg = free_cfg();
+        cfg.contacts.id = "id".into();
+        cfg.contacts.other_phones = vec!["other".into()];
+        cfg.contacts.next_step_date = "next_step_date".into();
+        let l = Leads::open_in(&cfg, dir.path()).unwrap();
+        let rows = l.rows();
+        let got: Vec<_> = rows.iter().map(|r| (r.has_number, r.whatsapp_id.as_str())).collect();
+        assert_eq!(got, [(false, "100000000000001@lid"), (false, ""), (true, "111222333444555@lid")]);
+        assert_eq!(rows[0].search.matches("100000000000001").count(), 1, "the id is no number: {}", rows[0].search);
+        let deniz = l.resolve_one("Deniz").unwrap();
+        assert!(l.whatsapp_hides_number(deniz));
+        assert_eq!(l.whatsapp_url(deniz, Some("Merhaba")).unwrap(), WHATSAPP_APP_URL);
+        let veli = l.resolve_one("Veli").unwrap();
+        assert!(!l.whatsapp_hides_number(veli));
+        assert!(l.whatsapp_url(veli, None).is_err());
+        let can = l.resolve_one("Can").unwrap();
+        assert!(!l.whatsapp_hides_number(can));
+        assert_eq!(l.whatsapp_url(can, None).unwrap(), "whatsapp://send?phone=905321110003");
+        // Due since January: Deniz comes up (on WhatsApp), Veli cannot be reached.
+        let today = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let due: Vec<bool> = l.rows_on(today).iter().map(|r| r.followup.due_today).collect();
+        assert_eq!(due[..2], [true, false]);
+        let item = ListItem::new(&rows[0], UiLanguage::Tr);
+        assert_eq!(item.whatsapp_id, "100000000000001@lid");
     }
 
     #[test]
