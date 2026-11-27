@@ -606,7 +606,7 @@ impl Default for Config {
             transcription: TranscriptionConfig::default(),
             phone: PhoneConfig::default(),
             summary: SummaryConfig::default(),
-            autostart: false,
+            autostart: true,
             setup_done: false,
             update: crate::update::UpdateSettings::default(),
         }
@@ -1032,6 +1032,7 @@ file = \"contacts.csv\"
         let dir = tempfile::tempdir().unwrap();
         let c = Config::load(&dir.path().join("nope.toml")).unwrap();
         assert_eq!(c.transcription.model, "large-v3-turbo");
+        assert!(c.autostart, "start at sign-in is on unless turned off");
     }
 
     #[test]
@@ -1146,11 +1147,11 @@ file = \"contacts.csv\"
         // A file with Windows line endings keeps them.
         std::fs::write(&p, original.replace('\n', "\r\n")).unwrap();
         let mut c = Config::load(&p).unwrap();
-        c.autostart = true;
+        c.autostart = false;
         c.save(&p).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(!text.replace("\r\n", "").contains('\n'), "{text}");
-        assert!(text.contains("autostart = true              # start at login, minimised\r\n"), "{text}");
-        assert!(Config::load(&p).unwrap().autostart);
+        assert!(text.contains("autostart = false             # start at login, minimised\r\n"), "{text}");
+        assert!(!Config::load(&p).unwrap().autostart);
     }
 }

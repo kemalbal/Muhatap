@@ -267,8 +267,10 @@ struct MuhatapApp {
 
 impl MuhatapApp {
     fn new(backend: Box<dyn Backend>, config: Config, paths: Paths, hooks: Hooks, opts: &RunOptions) -> Self {
-        // A moved program folder leaves a start-at-sign-in entry that starts nothing; point it here again.
+        // A moved program folder leaves a start-at-sign-in entry that starts nothing; point it here again. Only after
+        // the setup: before it, `autostart` is the default (on), and the setup asks first.
         if config.autostart
+            && !opts.first_run
             && let Err(e) = (hooks.autostart)(true)
         {
             log::warn!("refreshing the start-at-sign-in entry: {e:#}");

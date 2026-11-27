@@ -5,6 +5,10 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- Start at sign-in is on by default: a `config.toml` without `autostart` starts Muhatap when you sign in to Windows.
+  Muhatap writes the entry only after the first start's questions are answered; turn it off in Settings.
+
 ## [0.2.0-beta.2] - 2026-11-27
 
 ### Added

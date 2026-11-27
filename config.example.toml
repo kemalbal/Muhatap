@@ -9,7 +9,7 @@ ui_language = "tr"            # "tr" | "en"
 # Default: the data folder next to muhatap.exe (%LOCALAPPDATA%\Muhatap\data if that one is read-only)
 # data_dir = "C:/Users/you/Google Drive/Muhatap"
 default_country_code = "90"   # used to match national numbers (0532… ↔ +90532…)
-autostart = false             # start at login, minimised
+autostart = true              # start at login, minimised
 
 [contacts]
 # Which column of your contacts CSV holds which field (matched case-insensitively).
