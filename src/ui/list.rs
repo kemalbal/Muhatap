@@ -2348,10 +2348,6 @@ impl ListUi {
             }
             RowAction::Call => self.dial(key, rc.now, out),
             RowAction::WhatsApp => {
-                if hidden_number(row) && rc.dial != Dial::Ready {
-                    // Without the phone the chat cannot be opened by its ID: the name goes to WhatsApp's search.
-                    ui.ctx().copy_text(row.summary.name.trim().to_string());
-                }
                 // Opening the chat records nothing: the form says to press Save once the message is sent.
                 self.enqueue(Asked::Other, Command::OpenWhatsApp { key: key.clone() });
                 if open && self.seen.as_ref().is_some_and(|(k, _)| *k == key) {
@@ -3033,7 +3029,7 @@ fn row_ui(ui: &mut Ui, row: &ListRow, rc: &RowCtx, touched: bool, open: bool, cu
     (act, rect)
 }
 
-/// A contact WhatsApp knows only by an ID: no number, so its WhatsApp button opens WhatsApp without a chat.
+/// A contact WhatsApp knows only by an ID: no number, so its WhatsApp button opens the chat by that ID.
 fn hidden_number(row: &ListRow) -> bool {
     (!row.has_number || row.summary.phone.trim().is_empty()) && !row.whatsapp_id.is_empty()
 }

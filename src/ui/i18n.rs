@@ -141,10 +141,10 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("list.whatsapp", "WhatsApp", "WhatsApp"),
     (
         "list.whatsapp_hidden_tip",
-        "WhatsApp bu kişinin numarasını göstermiyor (reklamdan gelen sohbet). Telefon bağlıysa sohbet telefondaki \
-         WhatsApp'ta açılır; değilse bilgisayarda WhatsApp açılır ve ad panoya kopyalanır: aramaya yapıştırın.",
-        "WhatsApp hides this contact's number (a chat that came from an ad). With the phone connected the chat opens \
-         in WhatsApp on the phone; otherwise WhatsApp opens here and the name is copied: paste it into its search.",
+        "WhatsApp bu kişinin numarasını göstermiyor (reklamdan gelen sohbet). Sohbet WhatsApp'ın verdiği kimlikle \
+         açılır: bilgisayarda WhatsApp yoksa telefondaki WhatsApp'ta.",
+        "WhatsApp hides this contact's number (a chat that came from an ad). The chat opens by the ID WhatsApp gave: \
+         in WhatsApp on the phone when this computer has no WhatsApp.",
     ),
     ("list.called", "Aradım", "I called"),
     ("list.called_tip", "Telefondan aradıysan sonucu buradan gir.", "Called from your phone? Enter the result here."),

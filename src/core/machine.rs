@@ -348,8 +348,6 @@ pub enum Text {
     /// The call is in the log but the contact could not be updated; the reason follows after a colon.
     CallLoggedNoContact,
     WhatsAppOpened,
-    /// WhatsApp opened without a chat, for a contact it knows only by an ID; the name was copied.
-    WhatsAppOpenedFind,
     /// The chat of a contact WhatsApp knows only by an ID opened in WhatsApp on the phone.
     WhatsAppOpenedOnPhone,
     Dialling,
@@ -494,12 +492,6 @@ pub fn text(lang: UiLanguage, t: Text) -> &'static str {
         (UiLanguage::En, WhatsAppOpened) => "WhatsApp opened",
         (UiLanguage::Tr, WhatsAppOpenedOnPhone) => "WhatsApp sohbeti telefonda açıldı",
         (UiLanguage::En, WhatsAppOpenedOnPhone) => "The WhatsApp chat opened on the phone",
-        (UiLanguage::Tr, WhatsAppOpenedFind) => {
-            "WhatsApp açıldı. Numara gizli olduğu için sohbeti WhatsApp'ta adıyla arayın (ad panoya kopyalandı)"
-        }
-        (UiLanguage::En, WhatsAppOpenedFind) => {
-            "WhatsApp opened. The number is hidden, so search for the chat by name there (the name is copied)"
-        }
         (UiLanguage::Tr, Dialling) => "Telefon arıyor…",
         (UiLanguage::En, Dialling) => "The phone is dialling…",
         (UiLanguage::Tr, DialFilled) => "Numara telefonun çeviricisine yazıldı",

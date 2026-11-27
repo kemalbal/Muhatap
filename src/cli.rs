@@ -751,6 +751,23 @@ fn detail_text(d: &Detail, lang: crate::config::UiLanguage) -> String {
 }
 
 /// Opens a URL with the OS handler, without a console window and without shell parsing of `&`.
+/// Whether a program handles `<scheme>:` links on this computer: on Windows the `HKEY_CLASSES_ROOT\<scheme>` key
+/// with a "URL Protocol" value, which an installed WhatsApp registers for `whatsapp:`. [`open_url`] cannot tell, as
+/// Windows answers a link nothing handles with a dialog of its own. Elsewhere it is assumed.
+pub fn has_url_handler(scheme: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::HKEY_CLASSES_ROOT;
+        RegKey::predef(HKEY_CLASSES_ROOT).open_subkey(scheme).is_ok_and(|k| k.get_raw_value("URL Protocol").is_ok())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = scheme;
+        true
+    }
+}
+
 pub fn open_url(url: &str) -> anyhow::Result<()> {
     #[cfg(windows)]
     let mut cmd = {

@@ -10,9 +10,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
   a seek bar and the time sit next to "Klasörü aç". If it cannot be played, the card says so and opens it in
   Windows' own player instead.
 - A WhatsApp button for a contact WhatsApp knows only by an ID (`…@lid` instead of a number, as in a chat that began
-  from an ad). With the phone connected it opens the chat in WhatsApp on the phone (WhatsApp Business first); no
-  link opens such a chat, so without the phone it opens WhatsApp here and copies the name for its search. The
-  contact still comes up when it is due.
+  from an ad). It opens that chat in WhatsApp on the computer, or, when the computer has no WhatsApp, in WhatsApp
+  on the phone (WhatsApp Business first). The contact still comes up when it is due.
 
 ### Fixed
 - A WhatsApp ID (`…@lid`) in a phone column is no longer read as a phone number.

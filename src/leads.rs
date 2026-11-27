@@ -547,8 +547,13 @@ fn looks_like_number_part(s: &str) -> bool {
     s.chars().any(|c| c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_digit() || NUMBER_SEPARATORS.contains(c))
 }
 
-/// Opens WhatsApp (the desktop app) without a chat.
-pub const WHATSAPP_APP_URL: &str = "whatsapp://";
+/// The link that opens the chat of a WhatsApp ID (`<digits>@lid`) in WhatsApp on the computer:
+/// `whatsapp://chatOpen?lid=<id>`. WhatsApp for Windows makes the same link for the chats of its own taskbar jump
+/// list; it is not documented, and it opened such a chat on 27.11.2026 (WhatsApp 2.2645.101.0). No public link opens
+/// a chat by such an ID.
+pub fn whatsapp_chat_url(jid: &str) -> String {
+    format!("whatsapp://chatOpen?lid={}", percent_encode(jid))
+}
 
 /// `whatsapp://send?phone=<digits>[&text=<percent-encoded>]` for any spelling of a number.
 pub fn whatsapp_url(number_text: &str, default_cc: &str, text: Option<&str>) -> Result<String> {
@@ -1673,11 +1678,11 @@ impl Leads {
 
     /// WhatsApp link for a contact's first number.
     ///
-    /// A contact WhatsApp knows only by an ID ([`Leads::whatsapp_hides_number`]) gets [`WHATSAPP_APP_URL`]: no link
-    /// opens a chat by such an ID, so WhatsApp opens without one (and without the text).
+    /// A contact WhatsApp knows only by an ID ([`Leads::whatsapp_hides_number`]) gets [`whatsapp_chat_url`], without
+    /// the text.
     pub fn whatsapp_url(&self, c: &Contact, text: Option<&str>) -> Result<String> {
         match whatsapp_url(&self.summary(c).phone, self.cc(), text) {
-            Err(_) if self.whatsapp_hides_number(c) => Ok(WHATSAPP_APP_URL.to_string()),
+            Err(e) if self.whatsapp_hides_number(c) => self.whatsapp_id(c).map(|id| whatsapp_chat_url(&id)).ok_or(e),
             url => url,
         }
     }
@@ -2138,7 +2143,7 @@ mod tests {
         assert_eq!(rows[0].search.matches("100000000000001").count(), 1, "the id is no number: {}", rows[0].search);
         let deniz = l.resolve_one("Deniz").unwrap();
         assert!(l.whatsapp_hides_number(deniz));
-        assert_eq!(l.whatsapp_url(deniz, Some("Merhaba")).unwrap(), WHATSAPP_APP_URL);
+        assert_eq!(l.whatsapp_url(deniz, Some("Merhaba")).unwrap(), "whatsapp://chatOpen?lid=100000000000001%40lid");
         let veli = l.resolve_one("Veli").unwrap();
         assert!(!l.whatsapp_hides_number(veli));
         assert!(l.whatsapp_url(veli, None).is_err());

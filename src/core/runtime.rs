@@ -1997,35 +1997,43 @@ impl Shared {
 
     fn open_whatsapp(&self, key: &str) {
         let lang = self.cfg().ui_language;
-        // A chat WhatsApp knows only by an ID opens on the phone, whose WhatsApp takes the ID; without the phone (or
-        // when that fails) WhatsApp on the computer opens without the chat.
-        let hidden = self.with_contact(key, |l, c| {
-            Ok(l.whatsapp_hides_number(c).then(|| l.whatsapp_id(c)).flatten().map(|id| (id, l.summary_of(c).name)))
-        });
-        let device = lock(&self.device).clone();
-        if let (Ok(Some((jid, name))), Some(device)) = (hidden, device) {
-            match device.open_whatsapp_chat(&jid) {
-                Ok(package) => {
-                    log::info!("WhatsApp chat of {name} opened on the phone ({package})");
-                    self.set_list_notice(true, text(lang, Text::WhatsAppOpenedOnPhone).to_string(), None);
-                    self.activity(Activity::who("act.whatsapp", "", name));
-                    return;
-                }
-                Err(e) => log::warn!("opening the WhatsApp chat of {name} on the phone: {e:#}; opening it here"),
-            }
+        if !crate::cli::has_url_handler("whatsapp") && self.open_whatsapp_on_phone(key, lang) {
+            return;
         }
         let opened = self.with_contact(key, |l, c| {
             let url = l.whatsapp_url(c, None)?;
             crate::cli::open_url(&url)?;
-            Ok((l.summary_of(c).name, l.whatsapp_hides_number(c)))
+            Ok(l.summary_of(c).name)
         });
         match opened {
-            Ok((name, hidden)) => {
-                let notice = if hidden { Text::WhatsAppOpenedFind } else { Text::WhatsAppOpened };
-                self.set_list_notice(true, text(lang, notice).to_string(), None);
+            Ok(name) => {
+                self.set_list_notice(true, text(lang, Text::WhatsAppOpened).to_string(), None);
                 self.activity(Activity::who("act.whatsapp", "", name));
             }
             Err(e) => self.set_list_notice(false, self.error_text(&e), None),
+        }
+    }
+
+    /// Without WhatsApp on this computer, the chat of a contact WhatsApp knows only by an ID opens in WhatsApp on the
+    /// phone ([`Device::open_whatsapp_chat`]). `false` when it did not (no phone, a number to open the usual way, or
+    /// the phone refused).
+    fn open_whatsapp_on_phone(&self, key: &str, lang: UiLanguage) -> bool {
+        let Some(device) = lock(&self.device).clone() else { return false };
+        let hidden = self.with_contact(key, |l, c| {
+            Ok(l.whatsapp_hides_number(c).then(|| l.whatsapp_id(c)).flatten().map(|id| (id, l.summary_of(c).name)))
+        });
+        let Ok(Some((jid, name))) = hidden else { return false };
+        match device.open_whatsapp_chat(&jid) {
+            Ok(package) => {
+                log::info!("WhatsApp chat of {name} opened on the phone ({package})");
+                self.set_list_notice(true, text(lang, Text::WhatsAppOpenedOnPhone).to_string(), None);
+                self.activity(Activity::who("act.whatsapp", "", name));
+                true
+            }
+            Err(e) => {
+                log::warn!("opening the WhatsApp chat of {name} on the phone: {e:#}");
+                false
+            }
         }
     }
 
