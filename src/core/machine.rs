@@ -350,6 +350,8 @@ pub enum Text {
     WhatsAppOpened,
     /// WhatsApp opened without a chat, for a contact it knows only by an ID; the name was copied.
     WhatsAppOpenedFind,
+    /// The chat of a contact WhatsApp knows only by an ID opened in WhatsApp on the phone.
+    WhatsAppOpenedOnPhone,
     Dialling,
     DialFilled,
     /// Dialling refused: `phone.dial_mode = "off"`.
@@ -490,6 +492,8 @@ pub fn text(lang: UiLanguage, t: Text) -> &'static str {
         (UiLanguage::En, AlreadyInContacts) => "The number is already in the contacts; left unchanged",
         (UiLanguage::Tr, WhatsAppOpened) => "WhatsApp açıldı",
         (UiLanguage::En, WhatsAppOpened) => "WhatsApp opened",
+        (UiLanguage::Tr, WhatsAppOpenedOnPhone) => "WhatsApp sohbeti telefonda açıldı",
+        (UiLanguage::En, WhatsAppOpenedOnPhone) => "The WhatsApp chat opened on the phone",
         (UiLanguage::Tr, WhatsAppOpenedFind) => {
             "WhatsApp açıldı. Numara gizli olduğu için sohbeti WhatsApp'ta adıyla arayın (ad panoya kopyalandı)"
         }

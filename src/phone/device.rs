@@ -343,6 +343,23 @@ impl Device {
         Ok(())
     }
 
+    /// Opens a WhatsApp chat on the phone by its WhatsApp ID (`<digits>@lid`, see
+    /// [`crate::phone::number::whatsapp_ids`]). No link opens such a chat, but WhatsApp's own chat screen
+    /// (`com.whatsapp.Conversation`, the one its chat shortcuts start) takes the ID. WhatsApp Business is used when it
+    /// is installed, as a chat that began from an ad is with a business account. The screen is woken, so the chat is in
+    /// front once the phone is unlocked. Returns the app's package.
+    pub fn open_whatsapp_chat(&self, jid: &str) -> Result<&'static str> {
+        let cmd = whatsapp_chat_command("com.whatsapp", jid)?;
+        let installed = self.shell("pm list packages --user 0 com.whatsapp 2>/dev/null")?;
+        let package = whatsapp_package(&installed).ok_or_else(|| anyhow!("WhatsApp is not installed on the phone"))?;
+        let cmd = if package == "com.whatsapp" { cmd } else { whatsapp_chat_command(package, jid)? };
+        let out = self.shell(&cmd)?;
+        if out.contains("Error") || out.contains("Exception") {
+            bail!("the phone did not open the WhatsApp chat: {}", out.trim());
+        }
+        Ok(package)
+    }
+
     /// Process ids of the phone's processes named `name`. `pidof` first; if the (long) name is not found that way,
     /// the process list is searched, because the kernel truncates the short process name to 15 characters.
     fn pids_of(&self, name: &str) -> Result<Vec<u32>> {
@@ -692,6 +709,23 @@ fn helpers_to_stop(procs: &[(u32, String)], own_watcher_base: &str) -> Vec<u32> 
 fn watcher_host(name: &str) -> Option<&str> {
     let rest = name.strip_prefix(WATCHER_NAME_PREFIX)?;
     Some(rest.split_once('_').map_or(rest, |(host, _)| host))
+}
+
+/// The WhatsApp app to open a chat in ([`Device::open_whatsapp_chat`]), from `pm list packages` output: WhatsApp
+/// Business when it is installed, else WhatsApp.
+fn whatsapp_package(output: &str) -> Option<&'static str> {
+    let has = |package: &str| output.lines().any(|line| line.trim().strip_prefix("package:") == Some(package));
+    ["com.whatsapp.w4b", "com.whatsapp"].into_iter().find(|p| has(p))
+}
+
+/// The phone command that wakes the screen and opens the chat of a WhatsApp ID in `package`. Only `<digits>@lid` is
+/// taken, as the ID goes into a shell command.
+fn whatsapp_chat_command(package: &str, jid: &str) -> Result<String> {
+    let digits = jid.strip_suffix("@lid").unwrap_or_default();
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        bail!("not a WhatsApp ID: {jid:?}");
+    }
+    Ok(format!("input keyevent KEYCODE_WAKEUP; am start -n {package}/com.whatsapp.Conversation --es jid {jid}"))
 }
 
 /// The other computers that transcribe from a phone ([`Device::other_recording_hosts`]), by host tag.
@@ -1567,6 +1601,25 @@ mod tests {
         assert_eq!(procs.iter().map(|(p, _)| *p).collect::<Vec<_>>(), vec![101, 104]);
         let failed_touch = "touch: '/data/local/tmp/muhatap_rec_pc': Read-only file system\n";
         assert!(parse_recording_markers(failed_touch).is_empty());
+    }
+
+    /// 27.11.2026: a chat that began from an ad is known only by its WhatsApp ID; WhatsApp Business on the phone opened
+    /// it from this command.
+    #[test]
+    fn a_whatsapp_chat_opens_by_its_id_in_whatsapp_business_first() {
+        let both = "package:com.whatsapp\npackage:com.whatsapp.w4b\n";
+        assert_eq!(whatsapp_package(both), Some("com.whatsapp.w4b"));
+        assert_eq!(whatsapp_package("package:com.whatsapp\r\n"), Some("com.whatsapp"));
+        assert_eq!(whatsapp_package("package:com.whatsapp.extra\n"), None);
+        assert_eq!(whatsapp_package(""), None);
+        assert_eq!(
+            whatsapp_chat_command("com.whatsapp.w4b", "100000000000001@lid").unwrap(),
+            "input keyevent KEYCODE_WAKEUP; am start -n com.whatsapp.w4b/com.whatsapp.Conversation --es jid \
+             100000000000001@lid"
+        );
+        for bad in ["", "@lid", "1@lid; reboot", "905321110001@s.whatsapp.net", "12a@lid", "100000000000001"] {
+            assert!(whatsapp_chat_command("com.whatsapp", bad).is_err(), "{bad:?}");
+        }
     }
 
     /// Gate review 3: another computer's marker kept for good a recording this one judged by its own personal list

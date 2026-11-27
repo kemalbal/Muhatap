@@ -2348,8 +2348,8 @@ impl ListUi {
             }
             RowAction::Call => self.dial(key, rc.now, out),
             RowAction::WhatsApp => {
-                if hidden_number(row) {
-                    // No link opens a chat WhatsApp knows only by an ID: the name goes to WhatsApp's search.
+                if hidden_number(row) && rc.dial != Dial::Ready {
+                    // Without the phone the chat cannot be opened by its ID: the name goes to WhatsApp's search.
                     ui.ctx().copy_text(row.summary.name.trim().to_string());
                 }
                 // Opening the chat records nothing: the form says to press Save once the message is sent.

@@ -720,6 +720,11 @@ impl Leads {
         cols.flat_map(|col| number::whatsapp_ids(c.get(col))).collect()
     }
 
+    /// The contact's first WhatsApp ID (`…@lid`), if any.
+    pub fn whatsapp_id(&self, c: &Contact) -> Option<String> {
+        self.whatsapp_ids_of(c).into_iter().next()
+    }
+
     /// The contact has no phone number but a WhatsApp ID: it is reached on WhatsApp only.
     pub fn whatsapp_hides_number(&self, c: &Contact) -> bool {
         self.keys_of(c).is_empty() && !self.whatsapp_ids_of(c).is_empty()
