@@ -1,0 +1,3 @@
+# The code is written to 120 columns and keeps short constructs on one line.
+max_width = 120
+use_small_heuristics = "Max"

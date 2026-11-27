@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Muhatap</title>
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2e3648"/>
+      <stop offset="1" stop-color="#191e28"/>
+    </linearGradient>
+    <mask id="gap" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect width="1024" height="1024" fill="#fff"/>
+      <path d="M528,360 H686 A180,180 0 0 1 866,540 V568 A180,180 0 0 1 686,748 H528 A180,180 0 0 1 348,568 V540 A180,180 0 0 1 528,360 Z M866.0,568.0 Q866.0,811.8 879.9,864.0 Q848.4,759.6 690.0,748.0 L690.0,568.0 Z" fill="#000" stroke="#000" stroke-width="60" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <rect x="56" y="56" width="912" height="912" rx="204" fill="url(#plate)"/>
+  <g mask="url(#gap)">
+    <path d="M254,128 H514 A104,104 0 0 1 618,232 V408 A104,104 0 0 1 514,512 H254 A104,104 0 0 1 150,408 V232 A104,104 0 0 1 254,128 Z" fill="#c3c8d2"/>
+    <g fill="#5a6374">
+      <rect x="226" y="214" width="254" height="52" rx="26.0"/>
+      <rect x="226" y="308" width="166" height="40" rx="20.0"/>
+    </g>
+  </g>
+  <path d="M528,360 H686 A180,180 0 0 1 866,540 V568 A180,180 0 0 1 686,748 H528 A180,180 0 0 1 348,568 V540 A180,180 0 0 1 528,360 Z M866.0,568.0 Q866.0,811.8 879.9,864.0 Q848.4,759.6 690.0,748.0 L690.0,568.0 Z" fill="#f2b84b"/>
+  <g fill="#1f2430">
+    <rect x="424.0" y="502.0" width="46.0" height="104.0" rx="23.0"/>
+    <rect x="504.0" y="456.0" width="46.0" height="196.0" rx="23.0"/>
+    <rect x="584.0" y="426.0" width="46.0" height="256.0" rx="23.0"/>
+    <rect x="664.0" y="472.0" width="46.0" height="164.0" rx="23.0"/>
+    <rect x="744.0" y="508.0" width="46.0" height="92.0" rx="23.0"/>
+  </g>
+</svg>

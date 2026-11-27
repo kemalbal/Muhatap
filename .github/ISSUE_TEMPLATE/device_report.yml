@@ -1,0 +1,39 @@
+name: Device report / Cihaz bildirimi
+description: Tell us whether Muhatap works on your phone. / Muhatap telefonunuzda çalışıyor mu?
+labels: ["device"]
+body:
+  - type: input
+    id: phone
+    attributes:
+      label: Phone model / Telefon modeli
+      placeholder: Xiaomi Redmi Note 13
+    validations:
+      required: true
+  - type: input
+    id: android
+    attributes:
+      label: Android version and vendor skin / Android sürümü ve arayüz
+      placeholder: Android 14, HyperOS 1.0
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Muhatap version / Sürüm
+    validations:
+      required: true
+  - type: checkboxes
+    id: works
+    attributes:
+      label: What works? / Neler çalışıyor?
+      options:
+        - label: Pairing and connecting / Eşleştirme ve bağlanma
+        - label: Caller card on incoming calls / Gelen aramada kart
+        - label: Caller card on outgoing calls / Giden aramada kart
+        - label: Both voices in the recording / Kayıtta iki tarafın sesi
+        - label: Live transcript / Canlı yazı
+        - label: Dialling from the list / Listeden arama
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes / Notlar

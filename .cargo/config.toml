@@ -1,0 +1,11 @@
+# Release builds come from GitHub Actions on windows-latest, which uses the MSVC target; local builds use MinGW (gnu).
+# Both must give "one exe, nothing to install" and behave alike:
+# - crt-static links the C runtime into the exe (by default MSVC needs vcruntime140.dll, which a user may not have);
+# - MSVC's default main-thread stack is 1 MiB, smaller than the 2 MiB a MinGW build gets, so the release exe could
+#   overflow where the tested one does not; 8 MiB leaves room for both.
+# The gnu target needs nothing here.
+#
+# Note: a RUSTFLAGS environment variable replaces these flags instead of adding to them, so a build that sets one
+# (the release workflow does, for --remap-path-prefix) repeats them there.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/STACK:8388608"]

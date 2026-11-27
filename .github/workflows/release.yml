@@ -1,0 +1,120 @@
+# Publishes a GitHub release when a version tag (v0.2.0, v0.2.0-beta.1) is pushed. The in-app updater installs from
+# exactly these files, so this workflow is the only place a release is built:
+#   Muhatap-<ver>-windows-x64.zip         both exes plus README, LICENSE and the other files package.ps1 lists
+#   Muhatap-<ver>-windows-x64.zip.sha256  "<hex>  <zip name>"; the updater installs nothing without it
+# The tag must equal "v" + the Cargo.toml version: the app compares its built-in version with the tag, so a mismatch
+# would offer the same release again after every update. Versions with a "-" part become pre-releases, which only
+# installs with "Include beta versions" on see. To prepare one locally first, run scripts\release.ps1.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # Full history, so the ancestry check below can see origin/main.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check tag and version
+        id: version
+        run: |
+          $meta = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object name -eq "muhatap" | Select-Object -First 1).version
+          if (-not $version) { throw "no version for the muhatap package in Cargo.toml" }
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -ne "v$version") {
+            throw "tag $tag does not match the Cargo.toml version $version (expected v$version)"
+          }
+          # A release is built from reviewed code only: the tagged commit must already be on main.
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) { throw "the tagged commit is not on main; merge it first" }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$($version.Contains('-'))" >> $env:GITHUB_OUTPUT
+
+      - name: Tests
+        run: cargo test --locked
+
+      # CARGO_ENCODED_RUSTFLAGS replaces the rustflags of .cargo\config.toml, so the static C runtime and the 8 MiB
+      # stack are repeated here. --remap-path-prefix keeps the runner's folders out of the exe (panic messages and
+      # debug info would otherwise name them).
+      - name: Build
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $flags = @(
+            "-C", "target-feature=+crt-static",
+            "-C", "link-arg=/STACK:8388608",
+            "--remap-path-prefix=$env:GITHUB_WORKSPACE=muhatap",
+            "--remap-path-prefix=$cargoHome=cargo"
+          )
+          $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
+          cargo build --release --locked --bins
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+
+      - name: Package
+        run: ./scripts/package.ps1 -NoBuild
+
+      - name: Checksum and notes
+        id: files
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $name = "Muhatap-$version-windows-x64.zip"
+          $zip = Join-Path "dist" $name
+          if (-not (Test-Path $zip)) { throw "missing $zip" }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          # sha256sum format, UTF-8 without a byte order mark, LF line end.
+          [System.IO.File]::WriteAllText((Join-Path $PWD "$zip.sha256"), "$hash  $name`n")
+
+          # The notes are the CHANGELOG.md section "## [<version>]" up to the next "## [".
+          $notes = @()
+          if (Test-Path "CHANGELOG.md") {
+            $inside = $false
+            foreach ($line in Get-Content -Encoding UTF8 "CHANGELOG.md") {
+              if ($line -match '^## \[') {
+                if ($inside) { break }
+                $inside = $line.StartsWith("## [$version]")
+                continue
+              }
+              if ($inside) { $notes += $line }
+            }
+          }
+          $text = ($notes -join "`n").Trim()
+          if (-not $text) {
+            $text = "Muhatap $version. Install it from Settings > Updates, or unzip it over the old folder."
+          }
+          [System.IO.File]::WriteAllText((Join-Path $PWD "dist/notes.md"), "$text`n")
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $zip = "${{ steps.files.outputs.zip }}"
+          $ghArgs = @("release", "create", $env:GITHUB_REF_NAME, $zip, "$zip.sha256",
+                      "--title", "Muhatap $version", "--notes-file", "dist/notes.md")
+          if ("${{ steps.version.outputs.prerelease }}" -eq "True") { $ghArgs += "--prerelease" }
+          gh @ghArgs
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }

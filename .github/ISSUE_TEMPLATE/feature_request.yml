@@ -1,0 +1,15 @@
+name: Idea / Öneri
+description: Suggest an improvement. / Bir iyileştirme önerin.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you need to do? / Ne yapmanız gerekiyor?
+      description: Describe the work, not the button. / Düğmeyi değil, yapmak istediğiniz işi anlatın.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could Muhatap help? / Muhatap nasıl yardımcı olabilir?

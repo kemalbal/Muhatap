@@ -1,0 +1,83 @@
+[package]
+name = "muhatap"
+version = "0.2.0-beta.1"
+edition = "2024"
+description = "See who you're talking to: caller card, live transcript and call notes for Android phones, on your desktop"
+# Edition 2024 and let-chains need Rust 1.88; CI uses the stable toolchain of rust-toolchain.toml.
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/kemalbal/Muhatap"
+readme = "README.md"
+keywords = ["android", "caller-id", "transcription", "whisper", "crm"]
+categories = ["gui", "multimedia::audio"]
+# Distributed as a Windows zip from the GitHub releases, never through crates.io.
+publish = false
+default-run = "muhatap"
+
+[[bin]]
+name = "muhatap"
+path = "src/main.rs"
+
+# Console program for agents and scripts: shells wait for it and get real exit codes (see docs/leads-and-agents.md).
+[[bin]]
+name = "muhatap-cli"
+path = "src/bin/muhatap-cli.rs"
+
+# Build constraint: no C/C++ toolchain is required. Every dependency must be pure Rust (or use OS APIs only).
+# That is why TLS goes through native-tls (SChannel on Windows) and zip uses the pure-Rust deflate backend.
+[dependencies]
+anyhow = "1"
+thiserror = "2"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+# Config::save edits the user's config.toml in place, keeping comments and key order.
+toml_edit = "0.25"
+csv = "1"
+regex = "1"
+crossbeam-channel = "0.5"
+directories = "6"
+hound = "3"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.9"
+# Release tags against the running version (pure Rust, already in the tree).
+semver = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+ureq = { version = "3", default-features = false, features = ["native-tls", "json"] }
+zip = { version = "4", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+qrcode = { version = "0.14", default-features = false }
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+# Console attach for the command line (the release exe has the windows subsystem) and the window icon from the
+# executable's resources. Both crates are already in the tree via eframe.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+raw-window-handle = "0.6"
+# The "Listeyi içe aktar" file picker (Windows' own open dialog through windows-sys, no C code). Default features off:
+# they only add the Linux portal backends.
+rfd = { version = "0.15", default-features = false }
+
+[build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+egui_kittest = { version = "0.33", default-features = false }
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

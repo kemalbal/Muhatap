@@ -1,0 +1,5 @@
+# The latest stable Rust with the tools CI runs (cargo fmt --check, cargo clippy). The minimum version is
+# `rust-version` in Cargo.toml.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

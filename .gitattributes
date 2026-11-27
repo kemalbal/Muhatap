@@ -1,0 +1,7 @@
+* text=auto
+*.sh text eol=lf
+# Embedded in the executable: keep LF on every checkout
+assets/skill/*.md text eol=lf
+*.dex binary
+*.ico binary
+*.png binary

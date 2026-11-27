@@ -1,0 +1,29 @@
+/target
+/dist
+config.toml
+# ...except the build settings in .cargo/, which are part of the source.
+!/.cargo/config.toml
+*.wav
+*.raw
+*.bin
+*.gguf
+# Program-folder outputs when MUHATAP_HOME or the exe points at the repository: tools and binaries, models, logs
+# (they hold phone digits), a token left from the private beta, the local control token and update leftovers.
+/tools
+/data
+/engine
+/models
+/logs
+/secrets
+control.json
+update-pending
+update-rolled-back
+*.old
+*.bad
+*.part
+*.part.validator
+# phone/build.sh: its JDK, android.jar and d8.jar folder and its build output.
+/_arac/
+/phone/build
+# Local agent settings.
+.claude/

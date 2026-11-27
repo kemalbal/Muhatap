@@ -1,0 +1,39 @@
+name: Bug report / Hata bildirimi
+description: Something does not work as it should. / Bir şey olması gerektiği gibi çalışmıyor.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Türkçe yazabilirsiniz. Please do not paste phone numbers, names or recordings.
+  - type: input
+    id: version
+    attributes:
+      label: Muhatap version / Sürüm
+      description: Settings > About / Ayarlar > Hakkında
+      placeholder: 0.2.0-beta.1
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 24H2
+  - type: input
+    id: phone
+    attributes:
+      label: Phone and Android version (if it involves the phone) / Telefon ve Android sürümü
+      placeholder: Samsung Galaxy A54, Android 15
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened? / Ne oldu?
+      description: What you did, what you expected, what happened instead. / Ne yaptınız, ne bekliyordunuz, ne oldu?
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log lines / Günlük satırları
+      description: From logs\muhatap.log (Settings > About > Open logs folder). Remove anything private first.
+      render: text
