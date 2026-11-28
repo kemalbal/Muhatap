@@ -100,7 +100,10 @@ fn row_ui(ui: &mut Ui, r: &RecordingRow, l: UiLanguage) {
         {
             open_file(p);
         }
+        ui.add_space(8.0);
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            // Nothing may run under the buttons, however narrow the window.
+            ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
             ui.label(theme::muted(r.start.format("%d.%m.%Y %H:%M").to_string()));
             let dir = match r.direction {
                 Direction::Incoming => t(l, "rec.in"),
@@ -114,20 +117,39 @@ fn row_ui(ui: &mut Ui, r: &RecordingRow, l: UiLanguage) {
             } else {
                 t(l, "rec.hidden")
             };
-            ui.add(egui::Label::new(theme::bold(who)).truncate());
+            // Number, duration and state keep their width; the name is cut to what is left.
+            let mut tail: Vec<RichText> = Vec::new();
             if !r.name.is_empty() && !r.number.is_empty() {
-                ui.add(egui::Label::new(theme::muted(&r.number)).truncate());
+                tail.push(theme::muted(&r.number));
             }
             if let Some(d) = r.duration_sec.filter(|d| *d > 0) {
-                ui.label(theme::hint(duration_text(d, l)));
+                tail.push(theme::hint(duration_text(d, l)));
             }
-            if let Some(s) = state_text(r, l) {
-                ui.add(egui::Label::new(s).truncate());
+            tail.extend(state_text(r, l));
+            let gap = ui.spacing().item_spacing.x;
+            let tail_w: f32 = tail.iter().map(|t| text_width(ui, t) + gap).sum();
+            let name_w = (ui.available_width() - tail_w).max(MIN_NAME_W);
+            ui.allocate_ui_with_layout(Vec2::new(name_w, ROW_H), Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(theme::bold(who)).truncate());
+            });
+            for t in tail {
+                ui.add(egui::Label::new(t).truncate());
             }
         });
     });
     let y = ui.cursor().top();
     ui.painter().hline(ui.min_rect().x_range(), y, egui::Stroke::new(1.0_f32, LINE));
+}
+
+/// The name keeps at least this much room before the rest of the line is cut.
+const MIN_NAME_W: f32 = 80.0;
+
+/// The width `text` takes on one line.
+fn text_width(ui: &Ui, text: &RichText) -> f32 {
+    egui::WidgetText::from(text.clone())
+        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default)
+        .size()
+        .x
 }
 
 /// What is missing or going on, when it is not simply finished.

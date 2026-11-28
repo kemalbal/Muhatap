@@ -776,7 +776,14 @@ fn fake_recordings() -> muhatap::core::RecordingsView {
         revision: 1,
         rows: vec![
             row(12, "Selin Kaya", "0532 111 22 33", false, 192, ArchiveState::Pending),
-            row(95, "Deniz Aydın", "0532 111 22 44", true, 431, ArchiveState::Done),
+            row(
+                95,
+                "Enes Almina Yönetim Şahinler Yanı İnşaat Yöneticisi Deniz Aydın",
+                "0532 111 22 44",
+                true,
+                431,
+                ArchiveState::Done,
+            ),
             row(60 * 26, "", "0216 555 10 20", false, 64, ArchiveState::Done),
             row(60 * 50, "", "", false, 40, ArchiveState::NoRecording),
             row(60 * 72, "Murat Şahin", "0505 222 33 44", true, 15, ArchiveState::Failed("ses dosyası bozuk".into())),
