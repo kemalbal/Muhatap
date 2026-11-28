@@ -13,6 +13,7 @@
 //!   `list-detail` (the same without the notice), `list-done` (everyone due was contacted), `list-empty` (the
 //!   welcome panel), `list-phoneless` (no phone: copy and "Aradım"), `list-nodate`,
 //!   `list-whatsapp-id` (a contact WhatsApp knows only by an ID: the WhatsApp button alone).
+//! - `recordings`: the Kayıtlar tab with invented calls in every state.
 //! - `import`: the "Listeyi içe aktar" dialog with an invented list already chosen (a click cannot be simulated);
 //!   `import-start`: the same dialog before a file is chosen.
 
@@ -747,7 +748,39 @@ fn base_state() -> AppState {
         detail: None,
         list_notice: None,
         loading: false,
+        recordings: Some(Arc::new(fake_recordings())),
         ..AppState::new(Config::default())
+    }
+}
+
+fn fake_recordings() -> muhatap::core::RecordingsView {
+    use muhatap::core::{RecordingRow, RecordingsView};
+    use muhatap::store::archive::ArchiveState;
+    let now = Local::now();
+    let row = |mins: i64, name: &str, number: &str, out: bool, sec: u32, state: ArchiveState| {
+        let audio = matches!(state, ArchiveState::Done | ArchiveState::Pending);
+        let folder = std::path::PathBuf::from(format!("C:/Muhatap/data/calls/x{mins}"));
+        RecordingRow {
+            start: now - Dur::minutes(mins),
+            name: name.into(),
+            number: number.into(),
+            direction: if out { Direction::Outgoing } else { Direction::Incoming },
+            duration_sec: Some(sec),
+            audio: audio.then(|| folder.join("call.wav")),
+            transcript: matches!(state, ArchiveState::Done).then(|| folder.join("transcript.txt")),
+            state: Some(state),
+            folder,
+        }
+    };
+    RecordingsView {
+        revision: 1,
+        rows: vec![
+            row(12, "Selin Kaya", "0532 111 22 33", false, 192, ArchiveState::Pending),
+            row(95, "Deniz Aydın", "0532 111 22 44", true, 431, ArchiveState::Done),
+            row(60 * 26, "", "0216 555 10 20", false, 64, ArchiveState::Done),
+            row(60 * 50, "", "", false, 40, ArchiveState::NoRecording),
+            row(60 * 72, "Murat Şahin", "0505 222 33 44", true, 15, ArchiveState::Failed("ses dosyası bozuk".into())),
+        ],
     }
 }
 
@@ -933,6 +966,7 @@ fn main() -> anyhow::Result<()> {
         autostart: |_| Ok(()),
         start_tab: match scene.as_str() {
             "settings" => MainTab::Settings,
+            "recordings" => MainTab::Recordings,
             s if s.starts_with("phone") || downloads => MainTab::Phone,
             _ => MainTab::Contacts,
         },

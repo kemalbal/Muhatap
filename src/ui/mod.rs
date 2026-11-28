@@ -24,6 +24,7 @@ pub mod import;
 pub mod list;
 pub mod pairing;
 pub mod player;
+pub mod recordings;
 pub mod settings;
 pub mod setup_wizard;
 pub mod theme;
@@ -99,6 +100,8 @@ pub enum MainTab {
     Contacts,
     /// Connection status, setup downloads, pairing, test call and the activity log.
     Phone,
+    /// Every archived call: play, transcript, folder.
+    Recordings,
     Settings,
 }
 
@@ -240,6 +243,7 @@ struct MuhatapApp {
     pairing: Pairing,
     settings: SettingsForm,
     list: ListUi,
+    recordings: recordings::RecordingsUi,
     /// "Listeyi içe aktar" (closed until asked for).
     import: ImportDialog,
     cards: CardsUi,
@@ -287,6 +291,7 @@ impl MuhatapApp {
             hooks,
             pairing: Pairing::default(),
             list: ListUi::default(),
+            recordings: recordings::RecordingsUi::default(),
             import: ImportDialog::default(),
             cards: CardsUi::default(),
             start_minimized: opts.minimized,
@@ -366,10 +371,14 @@ impl MuhatapApp {
             let tabs = [
                 (MainTab::Contacts, "tab.contacts"),
                 (MainTab::Phone, "tab.phone"),
+                (MainTab::Recordings, "tab.recordings"),
                 (MainTab::Settings, "tab.settings"),
             ];
             for (tab, key) in tabs {
                 if theme::chip(ui, t(l, key), self.tab == tab).clicked() {
+                    if tab == MainTab::Recordings && self.tab != tab {
+                        self.recordings.reopen();
+                    }
                     self.tab = tab;
                 }
                 if tab == MainTab::Phone
@@ -598,6 +607,7 @@ impl MuhatapApp {
                     self.list.ui(ui, st, &env, out);
                 }
                 MainTab::Phone => self.phone_tab(ui, st, out),
+                MainTab::Recordings => self.recordings.ui(ui, st, self.config.ui_language, out),
                 MainTab::Settings => self.settings_tab(ui, st, out),
             }
         });

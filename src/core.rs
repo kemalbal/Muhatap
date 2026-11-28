@@ -56,6 +56,7 @@ use crate::config::{Config, DialMode};
 use crate::followup::{LastContact, Reason};
 use crate::leads::{CallFix, Detail, ListRow, ManualCall, Patch};
 use crate::paths::Paths;
+use crate::store::archive::ArchiveState;
 use crate::store::{CallRecord, Direction, HistoryInfo};
 use crate::stt::Speaker;
 
@@ -190,6 +191,8 @@ pub struct AppState {
     pub detail: Option<Arc<DetailView>>,
     /// The list tab's latest message.
     pub list_notice: Option<Notice>,
+    /// Every archived call for the recordings tab, loaded by [`Command::LoadRecordings`] and kept fresh afterwards.
+    pub recordings: Option<Arc<RecordingsView>>,
     /// Grows each time another launch of `muhatap.exe` asks this one to show its window (it may sit in the tray).
     /// The UI restores the window when the number changes.
     pub show_requests: u64,
@@ -233,6 +236,7 @@ impl AppState {
             list: Arc::default(),
             detail: None,
             list_notice: None,
+            recordings: None,
             show_requests: 0,
             pending_calls: 0,
             loading: true,
@@ -261,6 +265,33 @@ pub struct ListSnapshot {
     /// Sync-conflict copies next to the contacts file (`contacts (1).csv`, `contacts-DESKTOP-AB12.csv`): changes made
     /// on another computer may be in them. File names only; the list tab should warn about them.
     pub conflict_copies: Vec<String>,
+}
+
+/// The recordings tab: every archive folder, newest first.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RecordingsView {
+    /// Grows with every load.
+    pub revision: u64,
+    pub rows: Vec<RecordingRow>,
+}
+
+/// One archived call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordingRow {
+    pub folder: PathBuf,
+    pub start: DateTime<Local>,
+    /// Contact or phone-book name; empty when unknown.
+    pub name: String,
+    /// The number as shown to the user; empty for hidden numbers.
+    pub number: String,
+    pub direction: Direction,
+    pub duration_sec: Option<u32>,
+    /// `None` when `call.json` cannot be read.
+    pub state: Option<ArchiveState>,
+    /// `call.wav`, when it was fetched.
+    pub audio: Option<PathBuf>,
+    /// The after-call transcript, else the live text.
+    pub transcript: Option<PathBuf>,
 }
 
 /// The contact open in the list tab.
@@ -370,6 +401,8 @@ pub enum Command {
         id: u64,
         cmd: Box<Command>,
     },
+    /// Load every archived call into [`AppState::recordings`].
+    LoadRecordings,
     /// Load the contact into [`AppState::detail`].
     LoadDetail {
         key: String,

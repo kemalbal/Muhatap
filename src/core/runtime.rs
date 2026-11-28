@@ -22,7 +22,7 @@ use super::machine::{
 };
 use super::{
     AppState, Command, ConfigSnapshot, Connection, ContactView, DetailView, DialError, EngineState, ListOp,
-    ListSnapshot, Notice, SimulatedCall,
+    ListSnapshot, Notice, RecordingRow, RecordingsView, SimulatedCall,
 };
 use crate::config::{Config, ContactColumns, DialMode, EngineChoice, UiLanguage};
 use crate::leads::{CallFix, ContactSummary, Leads, LeadsError, ManualCall, Patch, STALE_CALL, STALE_KEY};
@@ -567,21 +567,24 @@ fn pick_recording(files: Vec<RemoteFile>, call: CallWindow, taken: &HashSet<Stri
 }
 
 /// The earliest call start the sweep reads from the phone's call log: the newest archived call (`folders`, oldest
-/// first), at most [`archive::SWEEP_MAX_DAYS`] back, less a margin for the same call. No later sweep reads further
-/// back, since folders are only added and the horizon moves forward: a recording begun before it is one no sweep
-/// will queue.
-fn sweep_floor(folders: &[archive::Listed], now: DateTime<Local>) -> DateTime<Local> {
-    let horizon = now - chrono::Duration::days(archive::SWEEP_MAX_DAYS);
+/// first), at most back to `horizon` ([`archive::sweep_horizon`]), less a margin for the same call. No later sweep
+/// reads further back, since folders are only added and the horizon moves forward: a recording begun before it is one
+/// no sweep will queue.
+fn sweep_floor(folders: &[archive::Listed], horizon: DateTime<Local>) -> DateTime<Local> {
     folders.last().map_or(horizon, |l| l.start.max(horizon)) - chrono::Duration::seconds(archive::SAME_CALL_SECS + 60)
 }
 
 /// Where the sweep reads from: the floor `held` since a connect while no sweep has completed, else the
 /// [`sweep_floor`] of `folders`. A sweep that failed at connect (the call log could not be read) is tried again
 /// later; by then the calls of this session have folders, and their floor would skip the calls made while the phone
-/// was away (a weekend). Never further back than [`sweep_floor`]'s horizon.
-fn sweep_since(held: Option<DateTime<Local>>, folders: &[archive::Listed], now: DateTime<Local>) -> DateTime<Local> {
-    let floor = sweep_floor(folders, now);
-    held.map_or(floor, |held| held.max(sweep_floor(&[], now)).min(floor))
+/// was away (a weekend). Never further back than `horizon`.
+fn sweep_since(
+    held: Option<DateTime<Local>>,
+    folders: &[archive::Listed],
+    horizon: DateTime<Local>,
+) -> DateTime<Local> {
+    let floor = sweep_floor(folders, horizon);
+    held.map_or(floor, |held| held.max(sweep_floor(&[], horizon)).min(floor))
 }
 
 /// Whether a card's call was joined midway: the watcher connected during it, so its recording holds the backlog of
@@ -986,6 +989,8 @@ pub(super) struct Shared {
     wake: Sender<()>,
     /// Feeds `DetailView::revision`; every detail load takes the next number.
     detail_rev: AtomicU64,
+    /// Feeds `RecordingsView::revision`.
+    recordings_rev: AtomicU64,
     /// The id of the [`Command::List`] being handled (0: none); the notice it ends with carries it.
     list_command: AtomicU64,
     /// The contacts file's modified time the list was last built from (`None`: the file did not exist or could not
@@ -1118,6 +1123,7 @@ impl Shared {
             shutting_down: AtomicBool::new(false),
             wake,
             detail_rev: AtomicU64::new(0),
+            recordings_rev: AtomicU64::new(0),
             list_command: AtomicU64::new(0),
             list_mtimes: Mutex::new(ListSourceTimes::default()),
             list_date: Mutex::new(Local::now().date_naive()),
@@ -1350,7 +1356,8 @@ impl Shared {
     /// ([`Self::hold_sweep_floor`]). Its recording stays on the phone meanwhile: the cleanup deletes only recordings
     /// the call log shows as unanswered or personal ([`expendable_recordings`]).
     fn unsweep(&self) {
-        self.hold_sweep_floor();
+        // No phone call here: this runs while a call rings, and the floor held at connect already reaches back.
+        self.hold_sweep_floor(None);
         self.resweep.store(true, Ordering::SeqCst);
         self.swept.store(false, Ordering::SeqCst);
     }
@@ -1503,6 +1510,7 @@ impl Shared {
                 return go;
             }
             Command::LoadDetail { key } => self.load_detail(&key),
+            Command::LoadRecordings => self.load_recordings(),
             Command::UpdateContact { key, patch } => self.update_contact(&key, &patch),
             Command::AddNote { key, text } => self.add_list_note(&key, &text),
             Command::LogCall { key, call } => self.log_list_call(&key, &call),
@@ -1883,6 +1891,45 @@ impl Shared {
         };
         lock(&self.state).detail = Some(Arc::new(view));
         self.repaint();
+    }
+
+    /// Reads every archive folder for the recordings tab.
+    fn load_recordings(&self) {
+        let revision = self.recordings_rev.fetch_add(1, Ordering::Relaxed) + 1;
+        let cc = self.cfg().default_country_code.clone();
+        let rows = archive::list_all(&self.data_dir())
+            .into_iter()
+            .rev()
+            .map(|l| {
+                let meta = l.folder.read_meta().ok();
+                let raw = meta.as_ref().map_or_else(|| l.digits.clone(), |m| m.number.clone());
+                let name = match meta.as_ref().map(|m| m.name.trim()) {
+                    Some(n) if !n.is_empty() => n.to_string(),
+                    _ => self.display_name(&raw, &cc),
+                };
+                let text = [TRANSCRIPT_FILE, LIVE_FILE].into_iter().find(|f| l.folder.has(f));
+                RecordingRow {
+                    start: l.start,
+                    name,
+                    number: if raw.is_empty() { String::new() } else { number::display(&raw, &cc) },
+                    direction: meta.as_ref().map_or(Direction::Incoming, |m| m.direction),
+                    duration_sec: meta.as_ref().and_then(|m| m.duration_sec),
+                    state: meta.map(|m| m.state),
+                    audio: l.folder.has_audio().then(|| l.folder.audio()),
+                    transcript: text.map(|f| l.folder.file(f)),
+                    folder: l.folder.path().to_path_buf(),
+                }
+            })
+            .collect();
+        lock(&self.state).recordings = Some(Arc::new(RecordingsView { revision, rows }));
+        self.repaint();
+    }
+
+    /// Reloads the recordings tab after an archive change, once the tab has been opened.
+    fn refresh_recordings(&self) {
+        if lock(&self.state).recordings.is_some() {
+            self.load_recordings();
+        }
     }
 
     /// After a write: refresh the list (and the open detail), show the notice, log the activity.
@@ -2596,6 +2643,7 @@ impl Shared {
                 }
             };
             sh.dispatch(Event::Transcript { card, status, path, summary });
+            sh.refresh_recordings();
             lock(&sh.after_calls).remove(&card);
             sh.count_pending();
         });
@@ -3382,7 +3430,9 @@ impl Shared {
                 *lock(&sh.sweep_held) = None;
                 sh.swept.store(true, Ordering::SeqCst);
             }
+            sh.refresh_recordings();
             sh.process_pending();
+            sh.refresh_recordings();
             let left = sh.count_pending();
             sh.archive_worker.store(false, Ordering::SeqCst);
             sh.schedule_pending_retry(left > 0);
@@ -3432,16 +3482,29 @@ impl Shared {
     /// At connect, before this session's live calls add folders: the floor the sweep reads from until one completes
     /// ([`sweep_since`]). A floor still held from an earlier session, whose sweep never completed, stays when it lies
     /// further back: the calls since then have not been swept either.
-    fn hold_sweep_floor(&self) {
-        let now = Local::now();
-        let folders = archive::list_folders(&self.data_dir(), now - chrono::Duration::days(archive::SWEEP_MAX_DAYS));
-        let floor = sweep_floor(&folders, now);
+    fn hold_sweep_floor(&self, device: Option<&Device>) {
+        let horizon = self.sweep_horizon(device);
+        let folders = archive::list_folders(&self.data_dir(), horizon);
+        let floor = sweep_floor(&folders, horizon);
         let mut held = lock(&self.sweep_held);
         *held = Some(held.map_or(floor, |earlier| earlier.min(floor)));
     }
 
-    /// Reads the phone's call log since the newest call archived before the phone connected (at most 7 days,
-    /// [`sweep_since`]) and creates a pending folder for every reached call that passes the after-call rule and has
+    /// How far back the sweep may read ([`archive::sweep_horizon`]): recordings stay on the phone, so the oldest one
+    /// tells how far back calls made away from the PC can be fetched. A week when the phone cannot list them.
+    fn sweep_horizon(&self, device: Option<&Device>) -> DateTime<Local> {
+        let oldest = device.and_then(|d| match d.list_recordings() {
+            Ok(files) => files.iter().map(|f| f.mtime).min(),
+            Err(e) => {
+                log::warn!("sweep: listing the recordings on the phone: {e:#}");
+                None
+            }
+        });
+        archive::sweep_horizon(Local::now(), oldest)
+    }
+
+    /// Reads the phone's call log since the newest call archived before the phone connected (a week, or back to the
+    /// oldest recording on the phone, [`Self::sweep_horizon`] and [`sweep_since`]) and creates a pending folder for every reached call that passes the after-call rule and has
     /// neither a folder nor a `calls.csv` record yet. Returns whether every such call has its folder now (with
     /// after-call transcription off there is none to make); `false` when the call log or the personal list could not
     /// be read (or the contacts, with "contacts only"), a folder could not be made, or the core shut down meanwhile.
@@ -3453,9 +3516,9 @@ impl Shared {
         let Some(device) = lock(&self.device).clone() else { return false };
         let cc = cfg.default_country_code.clone();
         let dir = cfg.data_dir(&self.paths);
-        let now = Local::now();
-        let folders = archive::list_folders(&dir, now - chrono::Duration::days(archive::SWEEP_MAX_DAYS));
-        let since = sweep_since(*lock(&self.sweep_held), &folders, now);
+        let horizon = self.sweep_horizon(Some(&device));
+        let folders = archive::list_folders(&dir, horizon);
+        let since = sweep_since(*lock(&self.sweep_held), &folders, horizon);
         let rows = match device.call_log_since(since) {
             Ok(r) => r,
             Err(e) => {
@@ -3754,7 +3817,7 @@ impl Shared {
         };
         // Until this session's sweep has completed, the phone cleanup deletes only recordings beyond any sweep.
         self.swept.store(false, Ordering::SeqCst);
-        self.hold_sweep_floor();
+        self.hold_sweep_floor(Some(&device));
         *lock(&self.device) = Some(device.clone());
         self.remember_device(&found.known().to_setting());
         self.set_connection(Connection::Connected { serial: serial.clone() });
@@ -4351,8 +4414,8 @@ mod tests {
     fn the_sweep_reads_from_the_newest_archived_call_at_most_a_week_back() {
         let now = Local.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap();
         let margin = chrono::Duration::seconds(archive::SAME_CALL_SECS + 60);
-        let week = chrono::Duration::days(archive::SWEEP_MAX_DAYS);
-        assert_eq!(sweep_floor(&[], now), now - week - margin);
+        let week = chrono::Duration::days(archive::SWEEP_MIN_DAYS);
+        assert_eq!(sweep_floor(&[], now - week), now - week - margin);
         let listed = |start: DateTime<Local>| archive::Listed {
             folder: CallFolder::at(PathBuf::from("calls")),
             start,
@@ -4360,8 +4423,8 @@ mod tests {
         };
         let newest = now - chrono::Duration::days(2);
         let folders = [listed(now - chrono::Duration::days(3)), listed(newest)];
-        assert_eq!(sweep_floor(&folders, now), newest - margin);
-        assert_eq!(sweep_floor(&[listed(now - chrono::Duration::days(20))], now), now - week - margin);
+        assert_eq!(sweep_floor(&folders, now - week), newest - margin);
+        assert_eq!(sweep_floor(&[listed(now - chrono::Duration::days(20))], now - week), now - week - margin);
     }
 
     /// Phone check 2: until a sweep completes it reads from the floor held at connect, so the calls archived live
@@ -4370,20 +4433,20 @@ mod tests {
     fn a_retried_sweep_reads_from_the_floor_held_at_connect() {
         let now = Local.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
         let margin = chrono::Duration::seconds(archive::SAME_CALL_SECS + 60);
-        let week = chrono::Duration::days(archive::SWEEP_MAX_DAYS);
+        let week = chrono::Duration::days(archive::SWEEP_MIN_DAYS);
         let listed = |start: DateTime<Local>| archive::Listed {
             folder: CallFolder::at(PathBuf::from("calls")),
             start,
             digits: String::new(),
         };
         let friday = now - chrono::Duration::days(3);
-        let held = sweep_floor(&[listed(friday)], now);
+        let held = sweep_floor(&[listed(friday)], now - week);
         let live = now - chrono::Duration::hours(1);
         let today = [listed(friday), listed(live)];
-        assert_eq!(sweep_since(None, &today, now), live - margin, "no floor held: a sweep has completed");
-        assert_eq!(sweep_since(Some(held), &today, now), friday - margin, "the weekend is still read");
+        assert_eq!(sweep_since(None, &today, now - week), live - margin, "no floor held: a sweep has completed");
+        assert_eq!(sweep_since(Some(held), &today, now - week), friday - margin, "the weekend is still read");
         let later = now + chrono::Duration::days(6);
-        assert_eq!(sweep_since(Some(held), &today, later), later - week - margin);
+        assert_eq!(sweep_since(Some(held), &today, later - week), later - week - margin);
     }
 
     /// Phone check 2: a reconnect before a sweep completed keeps the floor held at the first connect, the
@@ -4401,11 +4464,11 @@ mod tests {
         };
         let friday = Local::now() - chrono::Duration::days(3);
         done_call(friday);
-        sh.hold_sweep_floor();
+        sh.hold_sweep_floor(None);
         let held = *lock(&sh.sweep_held);
         assert!(held.is_some_and(|h| h < friday));
         done_call(Local::now() - chrono::Duration::minutes(10));
-        sh.hold_sweep_floor();
+        sh.hold_sweep_floor(None);
         assert_eq!(*lock(&sh.sweep_held), held, "the live call does not move the floor");
 
         // No adb at that path: the sweep cannot read the call log and is tried again at the next run.

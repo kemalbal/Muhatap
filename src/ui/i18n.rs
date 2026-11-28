@@ -45,6 +45,28 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("tab.phone", "Telefon", "Phone"),
     ("tab.settings", "Ayarlar", "Settings"),
     ("tab.contacts", "Kişiler", "Contacts"),
+    ("tab.recordings", "Kayıtlar", "Recordings"),
+    // ---- recordings tab
+    ("rec.title", "Görüşme kayıtları", "Call recordings"),
+    ("rec.count", "{n} kayıt", "{n} recordings"),
+    ("rec.refresh", "Yenile", "Refresh"),
+    ("rec.search_hint", "İsim, numara ya da tarih ara (25.11.2026)", "Search name, number or date (25.11.2026)"),
+    ("rec.loading", "Kayıtlar okunuyor…", "Reading the recordings…"),
+    (
+        "rec.empty",
+        "Henüz kayıt yok. Görüşmeler bittikten sonra burada görünür.",
+        "No recordings yet. Calls show up here once they end.",
+    ),
+    ("rec.no_match", "Aramaya uyan kayıt yok.", "No recording matches the search."),
+    ("rec.play", "Dinle", "Play"),
+    ("rec.transcript", "Döküm", "Transcript"),
+    ("rec.folder", "Klasör", "Folder"),
+    ("rec.in", "Gelen", "Incoming"),
+    ("rec.out", "Giden", "Outgoing"),
+    ("rec.hidden", "Gizli numara", "Hidden number"),
+    ("rec.pending", "Sırada", "Queued"),
+    ("rec.no_audio", "Ses kaydı yok", "No audio"),
+    ("rec.failed", "Hata", "Error"),
     ("tray.open", "Muhatap'ı aç", "Open Muhatap"),
     ("tray.quit", "Çık", "Quit"),
     ("tray.update", "Güncelleme var", "Update available"),
@@ -1380,11 +1402,12 @@ mod tests {
             include_str!("mod.rs"),
             include_str!("pairing.rs"),
             include_str!("player.rs"),
+            include_str!("recordings.rs"),
             include_str!("settings.rs"),
             include_str!("setup_wizard.rs"),
             include_str!("updates.rs"),
         ];
-        let re = regex::Regex::new(r#""((?:card|list|pair|wiz|set|status|conn|engine|tab|lang|unit|common|upd|phone|phoneless|tray|day|dial)\.[a-z_.0-9]+)""#).unwrap();
+        let re = regex::Regex::new(r#""((?:card|list|pair|rec|wiz|set|status|conn|engine|tab|lang|unit|common|upd|phone|phoneless|tray|day|dial)\.[a-z_.0-9]+)""#).unwrap();
         for src in sources {
             for cap in re.captures_iter(src) {
                 assert!(table().contains_key(&cap[1]), "missing i18n key {}", &cap[1]);

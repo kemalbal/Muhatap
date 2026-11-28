@@ -5,7 +5,13 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- A "Kayıtlar" tab lists every archived call, newest first, with buttons to play the audio, open the transcript and
+  open the folder, and a search by name, number or date.
+
 ### Changed
+- Calls made while the phone was away from the PC for more than a week are fetched too: the sweep at connect reads
+  the call log back to a day before the oldest recording still on the phone, up to 60 days.
 - Start at sign-in is on by default: a `config.toml` without `autostart` starts Muhatap when you sign in to Windows.
   Muhatap writes the entry only after the first start's questions are answered; turn it off in Settings.
 

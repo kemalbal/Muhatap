@@ -36,8 +36,12 @@ const CLAIM_STALE: Duration = Duration::from_secs(30 * 60);
 const PENDING_HORIZON_DAYS: i64 = 60;
 /// A call-log row and an archived call or a `calls.csv` record are "the same call" within this many seconds.
 pub const SAME_CALL_SECS: i64 = 90;
-/// The sweep never looks further back than this.
-pub const SWEEP_MAX_DAYS: i64 = 7;
+/// The sweep always looks this far back in the phone's call log.
+pub const SWEEP_MIN_DAYS: i64 = 7;
+/// The sweep looks further back, up to this, as long as the phone still holds recordings from then: calls made while
+/// the phone was away from the PC for weeks are still fetched. Equal to the pending horizon, so every folder the sweep
+/// creates is processed.
+pub const SWEEP_MAX_DAYS: i64 = PENDING_HORIZON_DAYS;
 const FOLDER_TIME: &str = "%Y-%m-%d_%H%M%S";
 
 /// Failed searches for the recording before a pending call is closed as [`ArchiveState::NoRecording`].
@@ -429,6 +433,20 @@ fn scan_folders(data_dir: &Path, since: DateTime<Local>, strict: bool) -> std::i
     Ok(out)
 }
 
+/// Every archive folder, oldest first.
+pub fn list_all(data_dir: &Path) -> Vec<Listed> {
+    list_folders(data_dir, DateTime::<Local>::from(SystemTime::UNIX_EPOCH))
+}
+
+/// How far back the sweep reads the call log: [`SWEEP_MIN_DAYS`], or back to a day before the oldest recording still
+/// on the phone (`oldest_recording`, Unix seconds of its last change), but never more than [`SWEEP_MAX_DAYS`].
+pub fn sweep_horizon(now: DateTime<Local>, oldest_recording: Option<i64>) -> DateTime<Local> {
+    let min = now - chrono::Duration::days(SWEEP_MIN_DAYS);
+    let max = now - chrono::Duration::days(SWEEP_MAX_DAYS);
+    let Some(at) = oldest_recording.and_then(|t| Local.timestamp_opt(t, 0).single()) else { return min };
+    (at - chrono::Duration::days(1)).clamp(max, min)
+}
+
 /// Folders whose `call.json` says `pending`, oldest first (look-back of 60 days).
 pub fn list_pending(data_dir: &Path, now: DateTime<Local>) -> Vec<(CallFolder, CallMeta)> {
     list_folders(data_dir, now - chrono::Duration::days(PENDING_HORIZON_DAYS))
@@ -784,5 +802,15 @@ mod tests {
         let got = select_sweep(&rows, &known, since, cc, |_| true);
         let who: Vec<_> = got.iter().map(|c| c.number.as_str()).collect();
         assert_eq!(who, ["05552222222"], "only the call far from the unnumbered folder");
+    }
+
+    #[test]
+    fn sweep_reaches_back_to_the_oldest_recording_on_the_phone() {
+        let now = at(12, 0, 0);
+        let days = |d: i64| now - chrono::Duration::days(d);
+        assert_eq!(sweep_horizon(now, None), days(SWEEP_MIN_DAYS), "no recordings: the last week");
+        assert_eq!(sweep_horizon(now, Some(days(2).timestamp())), days(SWEEP_MIN_DAYS), "never less than a week");
+        assert_eq!(sweep_horizon(now, Some(days(20).timestamp())), days(21), "a day before the oldest recording");
+        assert_eq!(sweep_horizon(now, Some(days(400).timestamp())), days(SWEEP_MAX_DAYS), "never more than the cap");
     }
 }
