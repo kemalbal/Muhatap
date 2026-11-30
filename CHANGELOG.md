@@ -5,6 +5,16 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0-beta.4] - 2026-11-30
+
+### Changed
+- **Kişiler:** Aramalar ve notlar artık belirgin çerçeveli ayrı kartlarda görünüyor. En yeni iki kayıt açık.
+  Daha eski kayıtları tek tıkla açabilirsiniz.
+- **Contacts:** Calls and notes now appear on separate cards with clearer borders. The two newest entries are
+  visible immediately. Expand the older entries to see the rest.
+
+## [0.2.0-beta.3] - 2026-11-28
+
 ### Added
 - A "Kayıtlar" tab lists every archived call, newest first, with buttons to play the audio, open the transcript and
   open the folder, and a search by name, number or date.
