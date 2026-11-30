@@ -420,11 +420,13 @@ fn parse_time(s: &str) -> Option<NaiveDateTime> {
         .ok()
 }
 
-/// "3 gün önce · 26.11 14:05".
+/// A single timestamp, retaining the year for older records.
 fn stamp_text(at: Option<NaiveDateTime>, raw: &str, now: NaiveDateTime, l: UiLanguage) -> String {
     let Some(at) = at else { return raw.trim().to_string() };
-    let when = if l == UiLanguage::Tr { at.format("%d.%m %H:%M") } else { at.format("%b %-d %H:%M") };
-    format!("{} \u{b7} {when}", ago(at, true, now, l))
+    if matches!((now.date() - at.date()).num_days(), 0 | 1) {
+        return clock_day(at, now, l);
+    }
+    format!("{} · {}", short_day(at.date(), now.date(), l), at.format("%H:%M"))
 }
 
 // ---- the list model ----------------------------------------------------------------------------------------------
@@ -2711,10 +2713,11 @@ impl ListUi {
         });
     }
 
-    /// The last two timeline entries, then the rest folded under "Tüm geçmiş (n)". A call can be corrected in place.
+    /// Show the latest two entries and fold the older ones.
     fn history(&mut self, ui: &mut Ui, d: &Detail, key: &str, rc: &RowCtx, env: &ListEnv) {
         let l = rc.l;
         let entries = timeline(d);
+        ui.label(theme::bold(t(l, "list.history_title")));
         if entries.is_empty() {
             ui.label(theme::muted(t(l, "list.no_history")));
             return;
@@ -2723,7 +2726,7 @@ impl ListUi {
             self.entry_ui(ui, *at, e, key, rc, env);
         }
         if entries.len() > 2 {
-            egui::CollapsingHeader::new(theme::hint(with_n(l, "list.history_all", entries.len())))
+            egui::CollapsingHeader::new(with_n(l, "list.history_older", entries.len() - 2))
                 .id_salt(("list-history", key))
                 .show(ui, |ui| {
                     for (at, e) in entries.iter().skip(2) {
@@ -2744,71 +2747,88 @@ impl ListUi {
         env: &ListEnv,
     ) {
         let l = rc.l;
-        match e {
-            Entry::Call(c, archive) => {
-                if self.fixing.as_ref().is_some_and(|f| f.old == **c) {
-                    self.fix_form(ui, key, rc, env);
-                    return;
-                }
-                let channel = Channel::from_call_column(&c.channel);
-                let ev = ContactEvent::from_call(c);
-                let (dir, two_way) = ev.as_ref().map_or((Dir::Out, false), |e| (e.dir, e.two_way));
-                let mut fix = false;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(theme::hint(stamp_text(at, &c.time, rc.now, l)));
-                    let mut kind = format!("{} {}", channel_icon(channel), contact_kind(channel, dir, two_way, l));
-                    if let Some(s) = c.duration_sec.filter(|s| *s > 0) {
-                        kind.push_str(" \u{b7} ");
-                        kind.push_str(&duration_text(s, l));
-                    }
-                    ui.label(RichText::new(kind).size(13.0));
-                    if !c.outcome.trim().is_empty() {
-                        ui.label(theme::bold(c.outcome.trim()).size(13.5));
-                    }
-                    fix = ui.link(RichText::new(t(l, "list.fix")).size(12.5).color(ACCENT)).clicked();
-                });
-                if fix {
-                    self.fixing = Some(FixForm::open(c, l));
-                }
-                if !c.note.trim().is_empty() {
-                    ui.add(egui::Label::new(c.note.trim()).wrap());
-                }
-                if let Some(a) = archive {
-                    archive_buttons(ui, a, l);
-                }
-            }
-            Entry::Note(n) => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(theme::hint(stamp_text(at, &n.time, rc.now, l)));
-                    ui.label(RichText::new(format!("\u{1f4dd} {}", t(l, "list.note"))).size(13.0));
-                });
-                ui.add(egui::Label::new(n.note.trim()).wrap());
-            }
-            Entry::Event(ev) => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let stamp = if ev.timed { stamp_text(at, "", rc.now, l) } else { ago(ev.at, false, rc.now, l) };
-                    ui.label(theme::hint(stamp));
-                    let kind =
-                        format!("{} {}", channel_icon(ev.channel), contact_kind(ev.channel, ev.dir, ev.two_way, l));
-                    ui.label(RichText::new(kind).size(13.0));
-                    ui.label(theme::hint(t(l, "list.from_history")));
-                });
-                if !ev.summary.trim().is_empty() {
-                    ui.add(egui::Label::new(ev.summary.trim()).wrap());
-                }
-            }
-            Entry::Archive(a) => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(theme::hint(stamp_text(at, &a.start, rc.now, l)));
-                    ui.label(RichText::new(format!("\u{1f3a4} {}", t(l, "list.archive_entry"))).size(13.0));
-                });
-                archive_buttons(ui, a, l);
-            }
+        if let Entry::Call(c, _) = e
+            && self.fixing.as_ref().is_some_and(|f| f.old == **c)
+        {
+            self.fix_form(ui, key, rc, env);
+            return;
         }
+        egui::Frame::new()
+            .fill(theme::DARK.history_card)
+            .stroke(Stroke::new(1.5_f32, theme::DARK.history_outline))
+            .corner_radius(theme::radius())
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let detail_text = |text: String| theme::hint(text).color(theme::ACTIVITY);
+                match e {
+                    Entry::Call(c, archive) => {
+                        let channel = Channel::from_call_column(&c.channel);
+                        let ev = ContactEvent::from_call(c);
+                        let (dir, two_way) = ev.as_ref().map_or((Dir::Out, false), |e| (e.dir, e.two_way));
+                        let mut fix = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let kind = format!("{} {}", channel_icon(channel), contact_kind(channel, dir, two_way, l));
+                            ui.label(theme::bold(kind).size(13.5));
+                            ui.label(detail_text(stamp_text(at, &c.time, rc.now, l)));
+                            if let Some(s) = c.duration_sec.filter(|s| *s > 0) {
+                                ui.label(detail_text(duration_text(s, l)));
+                            }
+                            fix = ui.link(RichText::new(t(l, "list.fix")).size(12.5).color(ACCENT)).clicked();
+                        });
+                        if fix {
+                            self.fixing = Some(FixForm::open(c, l));
+                        }
+                        if !c.outcome.trim().is_empty() {
+                            ui.add(egui::Label::new(theme::bold(c.outcome.trim())).wrap());
+                        }
+                        if !c.note.trim().is_empty() {
+                            ui.add(egui::Label::new(c.note.trim()).wrap());
+                        }
+                        if let Some(a) = archive {
+                            archive_buttons(ui, a, l);
+                        }
+                    }
+                    Entry::Note(n) => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(theme::bold(t(l, "list.note")).size(13.5));
+                            ui.label(detail_text(stamp_text(at, &n.time, rc.now, l)));
+                        });
+                        ui.add(egui::Label::new(n.note.trim()).wrap());
+                    }
+                    Entry::Event(ev) => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let stamp = if ev.timed {
+                                stamp_text(at, "", rc.now, l)
+                            } else {
+                                short_day(ev.at.date(), rc.now.date(), l)
+                            };
+                            let kind = format!(
+                                "{} {}",
+                                channel_icon(ev.channel),
+                                contact_kind(ev.channel, ev.dir, ev.two_way, l)
+                            );
+                            ui.label(theme::bold(kind).size(13.5));
+                            ui.label(detail_text(stamp));
+                            ui.label(detail_text(t(l, "list.from_history").into()));
+                        });
+                        if !ev.summary.trim().is_empty() {
+                            ui.add(egui::Label::new(ev.summary.trim()).wrap());
+                        }
+                    }
+                    Entry::Archive(a) => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(theme::bold(t(l, "list.archive_entry")).size(13.5));
+                            ui.label(detail_text(stamp_text(at, &a.start, rc.now, l)));
+                        });
+                        archive_buttons(ui, a, l);
+                    }
+                }
+            });
         ui.add_space(4.0);
     }
 
@@ -3409,6 +3429,22 @@ mod tests {
 
         fn sent(h: &Harness<'static, World>, f: impl Fn(&Command) -> bool) -> usize {
             h.state().out.iter().map(inner).filter(|c| f(c)).count()
+        }
+
+        #[test]
+        fn older_history_opens_below_the_two_recent_entries() {
+            let mut w = world();
+            let row = w.st.list.rows[0].clone();
+            let calls = ["Son görüşme", "İkinci görüşme", "Eski görüşme"].map(call).to_vec();
+            w.st = state(vec![row.clone()], Some(detail_of(&row, calls)));
+            let mut h = harness(w);
+            h.run_steps(3);
+            h.get_by_label("Son görüşme");
+            h.get_by_label("İkinci görüşme");
+            assert!(h.query_by_label("Eski görüşme").is_none());
+            h.get_by_label("Daha eski kayıtlar (1)").click();
+            h.run_steps(3);
+            h.get_by_label("Eski görüşme");
         }
 
         #[test]
