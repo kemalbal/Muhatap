@@ -110,9 +110,19 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          REPLACE_BETA: ${{ !github.event.created && !github.event.deleted && steps.version.outputs.prerelease == 'True' }}
         run: |
           $version = "${{ steps.version.outputs.version }}"
           $zip = "${{ steps.files.outputs.zip }}"
+          if ($env:REPLACE_BETA -eq "true") {
+            $publishedBeta = gh release view $env:GITHUB_REF_NAME --json isPrerelease --jq '.isPrerelease'
+            if ($LASTEXITCODE -ne 0 -or $publishedBeta -ne "true") { throw "expected an existing pre-release" }
+            gh release upload $env:GITHUB_REF_NAME $zip "$zip.sha256" --clobber
+            if ($LASTEXITCODE -ne 0) { throw "replacement upload failed" }
+            gh release edit $env:GITHUB_REF_NAME --notes-file dist/notes.md
+            if ($LASTEXITCODE -ne 0) { throw "release notes update failed" }
+            exit 0
+          }
           $ghArgs = @("release", "create", $env:GITHUB_REF_NAME, $zip, "$zip.sha256",
                       "--title", "Muhatap $version", "--notes-file", "dist/notes.md")
           if ("${{ steps.version.outputs.prerelease }}" -eq "True") { $ghArgs += "--prerelease" }

@@ -9,9 +9,12 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 - **Kişiler:** Aramalar ve notlar artık belirgin çerçeveli ayrı kartlarda görünüyor. En yeni iki kayıt açık.
-  Daha eski kayıtları tek tıkla açabilirsiniz.
+  Daha eski kayıtları tek tıkla açabilirsiniz. Görüşme giriş formu **Yeni kayıt ekle** başlıklı ayrı bir kartta.
 - **Contacts:** Calls and notes now appear on separate cards with clearer borders. The two newest entries are
-  visible immediately. Expand the older entries to see the rest.
+  visible immediately. Expand the older entries to see the rest. The entry form now has its own **Add a new entry** card.
+
+  Beta.4'ü daha önce kurduysanız yeni kartı almak için Windows paketini yeniden indirin.
+  If you already installed beta.4, download the Windows package again to get the new form.
 
 ## [0.2.0-beta.3] - 2026-11-28
 

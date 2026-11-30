@@ -245,6 +245,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ),
     ("list.no_history", "Henüz arama ya da not yok.", "No calls or notes yet."),
     ("list.history_title", "Aramalar ve notlar", "Calls and notes"),
+    ("list.new_entry", "Yeni kayıt ekle", "Add a new entry"),
     ("list.history_older", "Daha eski kayıtlar ({n})", "Older entries ({n})"),
     ("list.from_history", "(geçmiş dosyasından)", "(from the history file)"),
     ("list.archive_entry", "Kayıt", "Recording"),

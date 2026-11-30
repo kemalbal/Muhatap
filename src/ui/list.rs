@@ -2471,9 +2471,18 @@ impl ListUi {
         }
 
         self.history(ui, d, key, rc, env);
-        ui.add_space(2.0);
-        ui.separator();
-        self.form_ui(ui, st, row, d, pos, rc, env);
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(theme::BG)
+            .stroke(Stroke::new(1.5_f32, theme::DARK.history_outline))
+            .corner_radius(theme::radius())
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.heading(theme::section(t(l, "list.new_entry")));
+                ui.add_space(4.0);
+                self.form_ui(ui, st, row, d, pos, rc, env);
+            });
         other_fields(ui, d, env.config, l);
     }
 
