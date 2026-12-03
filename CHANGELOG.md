@@ -5,6 +5,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0-beta.5] - 2026-12-03
+
 ### Changed
 - **Liste:** Bizim mesajımıza yalnız teşekkür ya da emojiyle (🙏, "Teşekkürler", "Sağ olun") verilen cevap artık
   kişiyi **Cevap bekliyor**'a taşımıyor. Cevap okundu sayılır, takip bu mesajın gününden sayılır ve gerekçe
