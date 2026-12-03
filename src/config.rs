@@ -195,6 +195,9 @@ pub struct HistoryConfig {
     pub out_values: Vec<String>,
     /// Result values of a phone row that did not connect.
     pub unreached_values: Vec<String>,
+    /// Texts that mark an incoming message as only a courtesy (a thank-you, an emoji). A row whose result contains
+    /// one of them still counts as their reply but does not wait for ours. Empty: every incoming message waits.
+    pub courtesy_values: Vec<String>,
 }
 
 impl Default for HistoryConfig {
@@ -211,6 +214,7 @@ impl Default for HistoryConfig {
             in_values: strings(&["in", "incoming", "gelen"]),
             out_values: strings(&["out", "outgoing", "giden"]),
             unreached_values: strings(&["missed", "no answer", "unanswered", "cevapsız", "açılmadı"]),
+            courtesy_values: Vec::new(),
         }
     }
 }

@@ -283,8 +283,13 @@ fn clock_day(at: NaiveDateTime, now: NaiveDateTime, l: UiLanguage) -> String {
     }
 }
 
-/// The engine's reason in one short line, with relative times ("WhatsApp'tan yazdı, cevap verilmedi · 2 saat önce").
+/// Why the contact is on the list, with "🙏 ile cevap verdi · " in front when the cadence counts from a courtesy reply.
 fn reason_text(f: &Followup, now: NaiveDateTime, l: UiLanguage) -> String {
+    f.with_reply(reason_core(f, now, l), l)
+}
+
+/// The engine's reason in one short line, with relative times ("WhatsApp'tan yazdı, cevap verilmedi · 2 saat önce").
+fn reason_core(f: &Followup, now: NaiveDateTime, l: UiLanguage) -> String {
     let today = now.date();
     let day = |d: &NaiveDate| day_week(*d, today, l);
     match &f.reason {
@@ -1049,6 +1054,7 @@ impl Form {
             source: EventSource::MuhatapCall,
             // The preview runs only while the date is empty.
             next_call: None,
+            courtesy: None,
         }
     }
 }
@@ -4819,6 +4825,7 @@ mod tests {
                 summary: "yazdı".into(),
                 source: EventSource::History,
                 next_call: None,
+                courtesy: None,
             }],
         };
         let entries = timeline(&d);

@@ -123,6 +123,11 @@ pub struct ContactEvent {
     /// history rows and records without a date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_call: Option<NaiveDate>,
+    /// The text of a message from them that is only a courtesy (a thank-you, an emoji): after a message or call of
+    /// ours it is their reply, but nothing waits for our answer. Set for history rows marked by
+    /// `history.courtesy_values` or whose text passes [`is_courtesy_text`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub courtesy: Option<String>,
 }
 
 impl ContactEvent {
@@ -157,6 +162,7 @@ impl ContactEvent {
             summary: summary_text(&call.outcome, &call.note),
             source: EventSource::MuhatapCall,
             next_call: NaiveDate::parse_from_str(call.next_call.trim(), "%Y-%m-%d").ok(),
+            courtesy: None,
         })
     }
 
@@ -164,7 +170,8 @@ impl ContactEvent {
         self.dir == Dir::Out || (self.two_way && matches!(self.channel, Channel::Phone | Channel::InPerson))
     }
 
-    /// An incoming event that waits for our answer: a missed call or a message from them.
+    /// An incoming event that waits for our answer: a missed call or a message from them. A courtesy message after
+    /// ours is excluded by the rules, which see the events before it.
     fn waits_for_us(&self) -> bool {
         self.dir == Dir::In
             && match self.channel {
@@ -178,6 +185,44 @@ impl ContactEvent {
     fn handles(&self, from: NaiveDate) -> bool {
         (self.dir == Dir::Out || self.two_way) && self.at.date() >= from
     }
+}
+
+/// Words of a thank-you, folded (see [`fold`]). A message made only of these (and emoji or punctuation) is a
+/// courtesy; at least one must be a thanks word, so "çok" or "you" alone is not. "tamam" / "olur" are not here: they
+/// may be a real answer.
+const THANKS_WORDS: [&str; 14] = [
+    "tesekkurler",
+    "sag",
+    "tesekkur",
+    "tesekkurlerr",
+    "tsk",
+    "tskler",
+    "tsklr",
+    "sagol",
+    "sagolun",
+    "eyvallah",
+    "eyv",
+    "thanks",
+    "thank",
+    "thx",
+];
+const COURTESY_FILLERS: [&str; 6] = ["ederim", "ederiz", "cok", "olun", "ol", "you"];
+
+/// True when a message is only a thank-you or only emoji (no letters or digits, no question mark), e.g. "🙏🏻",
+/// "Teşekkürler", "Çok sağ olun 🙏", "eyvallah". "Tamam", "olur" and anything with other words are not.
+pub fn is_courtesy_text(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || text.contains('?') {
+        return false;
+    }
+    let folded = fold(text);
+    let words: Vec<&str> = folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if words.is_empty() {
+        // Emoji only: something that is neither ASCII nor whitespace.
+        return text.chars().any(|c| !c.is_ascii() && !c.is_whitespace());
+    }
+    words.iter().all(|w| THANKS_WORDS.contains(w) || COURTESY_FILLERS.contains(w))
+        && words.iter().any(|w| THANKS_WORDS.contains(w))
 }
 
 /// `outcome — note`, whichever exist, on one line.
@@ -609,6 +654,10 @@ pub struct Followup {
     /// The latest event of any kind.
     pub last_contact: Option<LastContact>,
     pub last_two_way: Option<NaiveDateTime>,
+    /// The last two-way contact was only their courtesy reply (a thank-you, an emoji) to us: its text, shown before
+    /// the cadence reason ("🙏 ile cevap verdi · 3 gündür ses yok").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replied_with: Option<String>,
     /// Sort key inside the section, smaller first; ties are broken by name (and key) by the caller.
     pub order: (u8, i64),
 }
@@ -624,6 +673,7 @@ impl Default for Followup {
             attempts: 0,
             last_contact: None,
             last_two_way: None,
+            replied_with: None,
             order: (0, i64::MAX),
         }
     }
@@ -631,7 +681,23 @@ impl Default for Followup {
 
 impl Followup {
     pub fn reason_text(&self, lang: UiLanguage) -> String {
-        self.reason.reason_text(lang)
+        self.with_reply(self.reason.reason_text(lang), lang)
+    }
+
+    /// `text` with "🙏 ile cevap verdi · " in front when the cadence counts from a courtesy reply.
+    pub fn with_reply(&self, text: String, lang: UiLanguage) -> String {
+        let cadence =
+            matches!(self.reason, Reason::Silent { .. } | Reason::SilentUntil { .. } | Reason::CadenceDone { .. });
+        let Some(reply) = self.replied_with.as_deref().filter(|_| cadence) else { return text };
+        let mut short: String = reply.split_whitespace().collect::<Vec<_>>().join(" ");
+        if short.chars().count() > 16 {
+            short = short.chars().take(15).collect::<String>() + "…";
+        }
+        if lang == UiLanguage::Tr {
+            format!("{short} ile cevap verdi · {text}")
+        } else {
+            format!("Replied with {short} · {text}")
+        }
     }
 
     fn set(mut self, section: Section, due: bool, reason: Reason, next: Option<NaiveDate>, order: (u8, i64)) -> Self {
@@ -683,15 +749,29 @@ fn evaluate_rules(facts: &ContactFacts<'_>, rules: &FollowupRules, today: NaiveD
     // one step. Events are oldest first, so the tries of a day are next to each other.
     let mut try_days: Vec<NaiveDate> = tries.iter().map(|e| e.at.date()).collect();
     try_days.dedup();
-    let f =
-        Followup { attempts, last_contact: events.last().map(LastContact::from), last_two_way, ..Followup::default() };
+    // A courtesy message (a thank-you, an emoji) answers something of ours before it: their reply, but the turn
+    // stays with them. One that opens the conversation still waits for us.
+    let courtesy_reply = |i: usize| {
+        let e = &events[i];
+        e.dir == Dir::In && e.courtesy.is_some() && events[..i].iter().any(|p| p.dir == Dir::Out)
+    };
+    let replied_with = last_two_way_index.filter(|&i| courtesy_reply(i)).and_then(|i| events[i].courtesy.clone());
+    let f = Followup {
+        attempts,
+        last_contact: events.last().map(LastContact::from),
+        last_two_way,
+        replied_with,
+        ..Followup::default()
+    };
     let status = status_or_first(&rules.statuses, facts.status);
     let rank = rules.rank(status);
 
     // 1 + 2. Closed, unless they wrote or called us again (and the status does not ignore that).
     let closed = status_in(status, &rules.closed_statuses);
     let replies_count = !facts.opted_out && !(closed && status_in(status, &rules.reply_ignores));
-    if replies_count && let Some((i, them)) = events.iter().enumerate().rev().find(|(_, e)| e.waits_for_us()) {
+    if replies_count
+        && let Some((i, them)) = events.iter().enumerate().rev().find(|(i, e)| e.waits_for_us() && !courtesy_reply(*i))
+    {
         let age = today.signed_duration_since(them.at.date()).num_days();
         let answered = events.iter().enumerate().any(|(j, e)| j != i && e.at >= them.at && e.answers_them());
         if age <= i64::from(rules.awaiting_reply_days) && !answered {
@@ -986,6 +1066,7 @@ mod tests {
             summary: String::new(),
             source: EventSource::MuhatapCall,
             next_call: None,
+            courtesy: None,
         }
     }
 
@@ -1070,6 +1151,29 @@ mod tests {
     }
 
     #[test]
+    fn courtesy_text_is_only_thanks_or_emoji() {
+        for yes in
+            ["🙏🏻", " 👍🏻👍🏻 ", "Teşekkürler", "TEŞEKKÜR EDERİM.", "Çok sağ olun 🙏", "Sağolun", "eyvallah", "Thank you!"]
+        {
+            assert!(is_courtesy_text(yes), "{yes}");
+        }
+        for no in [
+            "",
+            "Tamam",
+            "Tamamdır 👍🏻",
+            "olur",
+            "çok",
+            "Teşekkürler, yarın gelirim",
+            "🙏?",
+            "...",
+            "2",
+            "Tamamdır teşekkürler hocam",
+        ] {
+            assert!(!is_courtesy_text(no), "{no}");
+        }
+    }
+
+    #[test]
     fn awaiting_reply_until_we_answer() {
         let missed = ev(-1, Dir::In, Channel::Phone, false, false);
         let f = eval("in talks", None, std::slice::from_ref(&missed));
@@ -1090,6 +1194,34 @@ mod tests {
         assert_eq!(
             eval("in talks", None, &[ev(-30, Dir::In, Channel::WhatsApp, true, false)]).section,
             Section::AwaitingReply
+        );
+        // A courtesy reply (only thanks or an emoji) does not hand the turn back to us: the cadence after the talk
+        // applies, and an earlier real message still waits.
+        let thanks =
+            ContactEvent { courtesy: Some("🙏🏻".into()), ..ev(-3, Dir::In, Channel::WhatsApp, true, false) };
+        let f = eval("in talks", None, &[ev(-4, Dir::Out, Channel::WhatsApp, false, true), thanks.clone()]);
+        assert_eq!((f.section, f.last_two_way), (Section::NotDue, Some(thanks.at)));
+        assert_eq!(f.next_date, Some(day(4)), "the cadence counts from the thank-you");
+        assert_eq!(
+            f.reason_text(UiLanguage::Tr),
+            format!("🙏🏻 ile cevap verdi · Sonraki takip: {}", day_text(day(4), true))
+        );
+        let f = eval(
+            "in talks",
+            None,
+            &[
+                ev(-8, Dir::Out, Channel::WhatsApp, false, true),
+                ContactEvent { at: day(-7).and_hms_opt(10, 0, 0).unwrap(), ..thanks.clone() },
+            ],
+        );
+        assert_eq!(f.reason_text(UiLanguage::Tr), "🙏🏻 ile cevap verdi · 7 gündür ses yok · 1. takip");
+        // A courtesy message that opens the conversation still waits for us.
+        assert_eq!(eval("in talks", None, std::slice::from_ref(&thanks)).section, Section::AwaitingReply);
+        let asked = ev(-5, Dir::In, Channel::WhatsApp, true, false);
+        let f = eval("in talks", None, &[ev(-6, Dir::Out, Channel::WhatsApp, false, true), asked.clone(), thanks]);
+        assert_eq!(
+            (f.section, f.reason),
+            (Section::AwaitingReply, Reason::WroteUs { channel: Channel::WhatsApp, at: asked.at })
         );
         // Newest first inside the section.
         let newer = eval("in talks", None, &[ev(0, Dir::In, Channel::WhatsApp, true, false)]);

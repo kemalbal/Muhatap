@@ -90,6 +90,7 @@ summary = "summary"
 in_values = ["in", "incoming", "gelen"]
 out_values = ["out", "outgoing", "giden"]
 unreached_values = ["missed", "no answer", "unanswered", "cevapsız", "açılmadı"]
+courtesy_values = []          # result texts of a thanks/emoji-only incoming message: a reply, but not "awaiting"
 
 [transcription]
 enabled = true

@@ -223,6 +223,7 @@ fn event(
         summary: summary.into(),
         source: if channel == Channel::Phone { EventSource::MuhatapCall } else { EventSource::History },
         next_call: None,
+        courtesy: None,
     }
 }
 
@@ -410,6 +411,7 @@ fn fake_detail(list: &ListSnapshot, key: &str) -> DetailView {
         summary: "Kat planını tekrar istedi".into(),
         source: EventSource::History,
         next_call: None,
+        courtesy: None,
     });
     events.sort_by_key(|e| e.at);
     let detail = Detail {

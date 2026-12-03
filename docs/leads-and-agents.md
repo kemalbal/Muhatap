@@ -160,8 +160,9 @@ stability. Contacts without a usable number are never due.
 **Events** come from `calls.csv` and the optional read-only `[history]` CSV (another program's export: contact id
 or number, date, time, channel, direction, result, summary; `,` `;` or tab, BOM allowed). Rows that cannot be read
 are counted in `ListSnapshot.history.skipped_rows`; a missing or broken file never stops the list. A history phone
-row within 2 minutes of a Muhatap call in the same direction counts once. The app rebuilds the list when the
-contacts, `calls.csv` or the history file change, and once after midnight.
+row within 2 minutes of a Muhatap call in the same direction counts once. An incoming message whose result contains
+one of `history.courtesy_values` (a thank-you or an emoji only) counts as their reply but does not make them
+"awaiting". The app rebuilds the list when the contacts, `calls.csv` or the history file change, and once after midnight.
 
 **Outcome effects** (`[profile.effects."<outcome>"]`, merged over the preset's per outcome): `status` (written only
 from `only_from` statuses, ignored with a log line when it is not a profile status), `needs_date`, `channel`,

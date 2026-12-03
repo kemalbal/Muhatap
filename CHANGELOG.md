@@ -5,6 +5,12 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- **Liste:** Bizim mesajımıza yalnız teşekkür ya da emojiyle (🙏, "Teşekkürler", "Sağ olun") verilen cevap artık
+  kişiyi **Cevap bekliyor**'a taşımıyor. Cevap okundu sayılır, takip bu mesajın gününden sayılır ve gerekçe
+  "🙏 ile cevap verdi · …" diye başlar. "Tamam", "olur" gerçek cevap sayılmaya devam eder. Konuşmayı emojiyle
+  açan kişi yine cevap bekler. Geçmiş dosyasındaki işaret için yeni ayar: `history.courtesy_values`.
+
 ## [0.2.0-beta.4] - 2026-11-30
 
 ### Changed

@@ -10,7 +10,7 @@ use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use serde::{Deserialize, Serialize};
 
 use crate::config::HistoryConfig;
-use crate::followup::{Channel, ContactEvent, Dir, EventSource, summary_text};
+use crate::followup::{Channel, ContactEvent, Dir, EventSource, is_courtesy_text, summary_text};
 use crate::leads::{fold, parse_date};
 
 /// State of the history source, for the list snapshot ("history: today 09:12") and a log line.
@@ -124,6 +124,8 @@ fn parse(bytes: &[u8], cfg: &HistoryConfig) -> Result<(Vec<HistoryEvent>, usize)
     let ins: Vec<String> = cfg.in_values.iter().map(|v| fold(v.trim())).collect();
     let outs: Vec<String> = cfg.out_values.iter().map(|v| fold(v.trim())).collect();
     let unreached: Vec<String> = cfg.unreached_values.iter().map(|v| fold(v.trim())).collect();
+    let courtesy_marks: Vec<String> =
+        cfg.courtesy_values.iter().map(|v| fold(v.trim())).filter(|v| !v.is_empty()).collect();
 
     let mut rows = Vec::new();
     let mut skipped = 0;
@@ -157,6 +159,13 @@ fn parse(bytes: &[u8], cfg: &HistoryConfig) -> Result<(Vec<HistoryEvent>, usize)
         let channel = channel_of(get(channel_i));
         let result = get(result_i);
         let not_reached = !result.is_empty() && unreached.contains(&fold(result));
+        // A thanks/emoji-only message from them: marked by the exporting program or recognised from its text.
+        let text = get(summary_i);
+        let folded_result = fold(result);
+        let courtesy = (dir == Dir::In
+            && matches!(channel, Channel::WhatsApp | Channel::Other)
+            && (courtesy_marks.iter().any(|v| folded_result.contains(v.as_str())) || is_courtesy_text(text)))
+        .then(|| if text.is_empty() { result } else { text }.to_string());
         let (two_way, attempt) = match (channel, dir) {
             (Channel::InPerson, _) => (true, false),
             (Channel::Phone, Dir::In) => (!not_reached, false),
@@ -176,6 +185,7 @@ fn parse(bytes: &[u8], cfg: &HistoryConfig) -> Result<(Vec<HistoryEvent>, usize)
                 summary: summary_text(result, get(summary_i)),
                 source: EventSource::History,
                 next_call: None,
+                courtesy,
             },
         });
     }
@@ -272,6 +282,44 @@ mod tests {
         assert_eq!(rows[2].event.at.format("%H:%M").to_string(), "14:30");
         assert_eq!(flags(3), (Channel::Phone, Dir::In, false, false, true));
         assert_eq!(flags(4), (Channel::Other, Dir::Out, false, true, true));
+    }
+
+    #[test]
+    fn courtesy_values_mark_incoming_messages_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("h.csv"),
+            "who,date,time,channel,direction,result,summary
+             A1,2026-11-30,16:02,WhatsApp,gelen,1 mesaj (yalnız teşekkür/emoji),Sağ olun hocam
+             A1,2026-11-30,16:00,WhatsApp,giden,1 mesaj (yalnız teşekkür/emoji),Tamam
+             A2,2026-11-30,17:00,WhatsApp,gelen,3 mesaj,Fiyat sordu
+             A3,2026-11-30,18:00,WhatsApp,gelen,1 mesaj,🙏🏻
+             A4,2026-11-30,19:00,WhatsApp,gelen,1 mesaj,Tamamdır
+",
+        )
+        .unwrap();
+        let marks = |c: &HistoryConfig| -> Vec<(String, Dir, bool, Option<String>)> {
+            let rows = load_history(dir.path(), c).rows;
+            rows.iter().map(|r| (r.contact.clone(), r.event.dir, r.event.two_way, r.event.courtesy.clone())).collect()
+        };
+        let row = |who: &str, dir: Dir, two_way: bool, courtesy: Option<&str>| {
+            (who.to_string(), dir, two_way, courtesy.map(str::to_string))
+        };
+        // Recognised from the text alone: the emoji; not "Sağ olun hocam" (other words) nor "Tamamdır".
+        let mut c = cfg("h.csv", "who");
+        let own = vec![
+            row("A1", Dir::Out, false, None),
+            row("A1", Dir::In, true, None),
+            row("A2", Dir::In, true, None),
+            row("A3", Dir::In, true, Some("🙏🏻")),
+            row("A4", Dir::In, true, None),
+        ];
+        assert_eq!(marks(&c), own);
+        // The exporter's mark also counts, on incoming rows only.
+        c.courtesy_values = vec!["YALNIZ TEŞEKKÜR".into(), " ".into()];
+        let mut marked = own.clone();
+        marked[1].3 = Some("Sağ olun hocam".into());
+        assert_eq!(marks(&c), marked);
     }
 
     #[test]
